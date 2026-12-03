@@ -692,6 +692,19 @@ namespace cso_gui
 		}
 	}
 
+	void StudioModel::TexCoordScale(const Mesh &mesh, const Texture *tex,
+		float &uScale, float &vScale)
+	{
+		uScale = 1.0f;
+		vScale = 1.0f;
+		if (mesh.uvNormalized || tex == nullptr)
+			return;
+		if (tex->width > 0)
+			uScale = 1.0f / static_cast<float>(tex->width);
+		if (tex->height > 0)
+			vScale = 1.0f / static_cast<float>(tex->height);
+	}
+
 	void StudioModel::SetTextureImage(int index, const QImage &image)
 	{
 		if (index < 0 || index >= static_cast<int>(textures_.size()) || image.isNull())
@@ -1962,13 +1975,20 @@ namespace cso_gui
 	//                    numSubMesh, subMeshIndex, 0, 0
 	//   submesh: int skinRef (index into the skin table), firstIndex, indexCount
 	//            -- ranges of the mesh's index list, each drawn with its own
-	//            texture. 12-byte entries in all files seen (always one
-	//            submesh so far); another published converter assumes 16, so
-	//            both strides are tried and the one whose ranges tile the
-	//            index list wins (see the loop below). One Mesh per submesh.
+	//            texture. 12-byte entries (v_lightningmelee has 8 of them for
+	//            17 textures); another published converter assumes 16, so
+	//            both strides are tried. The ranges do NOT have to tile the
+	//            index list: the engine just draws [firstIndex, firstIndex +
+	//            indexCount) for every entry, and real files overlap or leave
+	//            gaps (v_lightningmelee: the little glass/coil panels). So a
+	//            table that tiles exactly is preferred (it also decides the
+	//            stride), otherwise every entry whose range lies inside the
+	//            index list is used as stored. One Mesh per submesh.
 	//   vertex, 48 bytes: float pos[3], normal[3], uv[2];   (bind pose, model
-	//                     space; uv is in 0..1 over the texture, v not flipped
-	//                     -- multiplied by the submesh texture size here)
+	//                     space; uv is in 0..1 over the texture, v not flipped.
+	//                     Kept normalised, see Mesh::uvNormalized: the embedded
+	//                     texture is frequently a 4x1 stub for an external .dds
+	//                     of another size, so texel units would be wrong.)
 	//                     uint8 bone[4]; uint8 weight[4] (sum 255);
 	//                     int flag (0/1, meaning unknown); int 0
 	//   indices: uint32 triangle list, relative to the mesh's own vertices.
@@ -2001,16 +2021,6 @@ namespace cso_gui
 			const Matrix4 inv = InvertRigid(restWorld[i]);
 			std::copy(inv.m, inv.m + 16, inverseRest_[i].begin());
 		}
-
-		const auto textureForSkin = [&](int skinRef) -> const Texture *
-		{
-			if (skinRef < 0 || skinRef >= static_cast<int>(skinRefs_.size()))
-				return nullptr;
-			const int tex = skinRefs_[static_cast<size_t>(skinRef)];
-			if (tex < 0 || tex >= static_cast<int>(textures_.size()))
-				return nullptr;
-			return &textures_[static_cast<size_t>(tex)];
-		};
 
 		for (int bp = 0; bp < h.numBodyParts; ++bp)
 		{
@@ -2070,9 +2080,23 @@ namespace cso_gui
 						// Submesh table: (skinRef, firstIndex, indexCount) ranges
 						// of the index list, each with its own texture. 12-byte
 						// entries in every file seen; a 16-byte stride is
-						// accepted too, whichever makes the ranges tile the whole
-						// list. Without a usable table the whole list is one
-						// submesh on the skin ref stored at subMeshIndex.
+						// accepted too.
+						//
+						// The engine draws [first, first + count) of every entry
+						// as stored, and the ranges are NOT guaranteed to tile
+						// the list: v_lightningmelee overlaps and leaves gaps in
+						// its small glass/coil panels (skins 0/1/3/4), yet is
+						// drawn fine in game. Requiring an exact tiling made this
+						// whole model fall back to "one submesh on skin ref 1"
+						// -- the 20000 indices of the sword body were then drawn
+						// with a 128x128 glass texture.
+						//
+						// So: a table that tiles the list exactly wins (and picks
+						// the stride, which a stray 16-byte layout would not
+						// survive); failing that, the 12-byte table is used as
+						// stored as long as every range lies inside the list.
+						// Without a usable table the whole list is one submesh on
+						// the skin ref stored at subMeshIndex.
 						struct SubRange
 						{
 							int skinRef = 0;
@@ -2080,34 +2104,46 @@ namespace cso_gui
 							int count = 0;
 						};
 						std::vector<SubRange> ranges;
-						for (const size_t entryStride : { size_t(12), size_t(16) })
+						if (numSubMesh > 0 && numSubMesh <= 64 && subMeshIndex > 0)
 						{
-							if (numSubMesh <= 0 || numSubMesh > 64 || subMeshIndex <= 0)
-								continue;
-							// Every entry but the last is entryStride long; only
-							// the first 12 bytes of the last one are read.
-							const size_t tableBytes =
-								entryStride * static_cast<size_t>(numSubMesh - 1) + 12;
-							if (!InRange(static_cast<size_t>(subMeshIndex), tableBytes, size_))
-								continue;
+							const auto readTable = [&](size_t entryStride, bool requireTiling,
+								std::vector<SubRange> &table) -> bool
+							{
+								// Every entry but the last is entryStride long; only
+								// the first 12 bytes of the last one are read.
+								const size_t tableBytes =
+									entryStride * static_cast<size_t>(numSubMesh - 1) + 12;
+								if (!InRange(static_cast<size_t>(subMeshIndex), tableBytes, size_))
+									return false;
+								table.clear();
+								int expectedStart = 0;
+								for (int k = 0; k < numSubMesh; ++k)
+								{
+									const int e = subMeshIndex + k * static_cast<int>(entryStride);
+									const SubRange r{ Int(e), Int(e + 4), Int(e + 8) };
+									if (r.skinRef < 0 || r.first < 0 || r.count < 0 ||
+										r.first % 3 != 0 || r.count % 3 != 0 ||
+										r.first > numIndices || r.count > numIndices - r.first)
+										return false;
+									if (requireTiling && r.first != expectedStart)
+										return false;
+									expectedStart = r.first + r.count;
+									table.push_back(r);
+								}
+								return !requireTiling || expectedStart == numIndices;
+							};
+
 							std::vector<SubRange> trial;
-							int expectedStart = 0;
-							bool ok = true;
-							for (int k = 0; k < numSubMesh && ok; ++k)
+							for (const size_t entryStride : { size_t(12), size_t(16) })
 							{
-								const int e = subMeshIndex + k * static_cast<int>(entryStride);
-								SubRange r{ Int(e), Int(e + 4), Int(e + 8) };
-								ok = r.first == expectedStart && r.count >= 0 &&
-									r.count % 3 == 0 && r.first + r.count <= numIndices &&
-									r.skinRef >= 0;
-								expectedStart = r.first + r.count;
-								trial.push_back(r);
+								if (readTable(entryStride, true, trial))
+								{
+									ranges = std::move(trial);
+									break;
+								}
 							}
-							if (ok && expectedStart == numIndices)
-							{
+							if (ranges.empty() && readTable(12, false, trial))
 								ranges = std::move(trial);
-								break;
-							}
 						}
 						if (ranges.empty())
 						{
@@ -2118,8 +2154,9 @@ namespace cso_gui
 						}
 
 						// Vertices of this mesh, shared by all its submeshes. The
-						// UVs stay 0..1 here; each submesh scales them with its
-						// own texture size below.
+						// UVs stay 0..1 (Mesh::uvNormalized): which texture a
+						// submesh ends up with -- and its size -- is only known
+						// after the external textures were bound.
 						std::vector<float> rawU(static_cast<size_t>(numVerts));
 						std::vector<float> rawV(static_cast<size_t>(numVerts));
 						const size_t baseVert = sub.rawVerts.size();
@@ -2149,12 +2186,7 @@ namespace cso_gui
 						{
 							Mesh mesh;
 							mesh.skinref = range.skinRef;
-							// UVs in texel units of this submesh's texture,
-							// like the old format (the viewer divides by the
-							// texture size again when uploading).
-							const Texture *tex = textureForSkin(mesh.skinref);
-							const float texW = tex ? static_cast<float>(tex->width) : 256.0f;
-							const float texH = tex ? static_cast<float>(tex->height) : 256.0f;
+							mesh.uvNormalized = true;
 
 							const int numTris = range.count / 3;
 							mesh.triangles.reserve(static_cast<size_t>(numTris));
@@ -2181,9 +2213,9 @@ namespace cso_gui
 								tri.na = sub.rawNorms[static_cast<size_t>(g[0])];
 								tri.nb = sub.rawNorms[static_cast<size_t>(g[1])];
 								tri.nc = sub.rawNorms[static_cast<size_t>(g[2])];
-								tri.sa = rawU[idx[0]] * texW; tri.ta = rawV[idx[0]] * texH;
-								tri.sb = rawU[idx[1]] * texW; tri.tb = rawV[idx[1]] * texH;
-								tri.sc = rawU[idx[2]] * texW; tri.tc = rawV[idx[2]] * texH;
+								tri.sa = rawU[idx[0]]; tri.ta = rawV[idx[0]];
+								tri.sb = rawU[idx[1]]; tri.tb = rawV[idx[1]];
+								tri.sc = rawU[idx[2]]; tri.tc = rawV[idx[2]];
 								tri.texture = mesh.skinref;
 								tri.vertA = g[0]; tri.vertB = g[1]; tri.vertC = g[2];
 								tri.normA = g[0]; tri.normB = g[1]; tri.normC = g[2];

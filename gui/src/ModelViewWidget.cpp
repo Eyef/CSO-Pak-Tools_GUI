@@ -612,15 +612,13 @@ void main()
 				if (mesh.triangles.empty())
 					continue;
 				const int texIndex = skinToTex(mesh.skinref);
-				// Normalize texel UVs by the resolved texture's width/height.
+				// Normalize texel UVs by the resolved texture's width/height
+				// (version 2026 meshes already carry 0..1 coordinates).
 				float uScale = 1.0f, vScale = 1.0f;
 				if (texIndex >= 0 && texIndex < static_cast<int>(model_->Textures().size()))
 				{
-					const auto &t = model_->Textures()[static_cast<size_t>(texIndex)];
-					if (t.width > 0)
-						uScale = 1.0f / t.width;
-					if (t.height > 0)
-						vScale = 1.0f / t.height;
+					StudioModel::TexCoordScale(mesh,
+						&model_->Textures()[static_cast<size_t>(texIndex)], uScale, vScale);
 				}
 				auto gpu = std::make_unique<GpuMesh>();
 				gpu->texture = texIndex;

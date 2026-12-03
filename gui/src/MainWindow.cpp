@@ -2002,6 +2002,80 @@ void MainWindow::ConvertSelectedModelsToV10(const std::vector<PakTreeModel::Reso
 	if (dir.isEmpty())
 		return;
 
+	// 2026 models often only *name* a texture ("#256256name.dds"): the embedded
+	// copy is a 4x1 stub and the real picture is a separate file. The preview
+	// binds those files before drawing; the converter has to do the same, or
+	// the classic model gets the stub as its texture. The folders are walked
+	// once for the whole batch.
+	QStringList looseTextureFiles;
+	{
+		QStringList folders;
+		if (!textureFolder_.isEmpty() && QDir(textureFolder_).exists())
+			folders << textureFolder_;
+		const QString bundled = BundledTextureFolder();
+		if (!bundled.isEmpty() && !folders.contains(bundled, Qt::CaseInsensitive))
+			folders << bundled;
+		for (const QString &folder : folders)
+		{
+			QDirIterator it(folder, QDir::Files, QDirIterator::Subdirectories);
+			while (it.hasNext())
+				looseTextureFiles << it.next();
+		}
+	}
+	// FindTextureFile prefers the archive of the "current" model; point it at
+	// the model being converted and put the preview's state back afterwards.
+	const int savedModelPakIndex = currentModelPakIndex_;
+	const int savedModelNarIndex = currentModelNarIndex_;
+	const auto bindExternalTextures = [&](cso_gui::StudioModel &model,
+		const FoundEntry &source) -> int
+	{
+		currentModelPakIndex_ = -1;
+		currentModelNarIndex_ = -1;
+		for (int i = 0; i < static_cast<int>(archives_.size()); ++i)
+			if (source.pak != nullptr && archives_[static_cast<size_t>(i)].get() == source.pak)
+				currentModelPakIndex_ = i;
+		for (int i = 0; i < static_cast<int>(narArchives_.size()); ++i)
+			if (source.nar != nullptr && narArchives_[static_cast<size_t>(i)].get() == source.nar)
+				currentModelNarIndex_ = i;
+
+		int bound = 0;
+		for (size_t ti = 0; ti < model.Textures().size(); ++ti)
+		{
+			if (!TextureLooksExternal(model.Textures()[ti]))
+				continue;
+			const std::string name = model.Textures()[ti].name;
+
+			QImage image;
+			const FoundEntry found = FindTextureFile(name);
+			if (found.valid())
+			{
+				try
+				{
+					image = DecodeImageData(found.extract(), found.extension());
+				}
+				catch (const std::exception &)
+				{
+				}
+			}
+			if (image.isNull())
+			{
+				for (const QString &candidate : looseTextureFiles)
+				{
+					if (!FileMatchesTextureName(candidate, name))
+						continue;
+					image = DecodeImageFile(candidate);
+					if (!image.isNull())
+						break;
+				}
+			}
+			if (image.isNull())
+				continue;
+			model.SetTextureImage(static_cast<int>(ti), image);
+			++bound;
+		}
+		return bound;
+	};
+
 	cso_gui::MdlConvertSettings settings;
 	QStringList convertedLines;
 	QStringList skippedLines;
@@ -2070,6 +2144,7 @@ void MainWindow::ConvertSelectedModelsToV10(const std::vector<PakTreeModel::Reso
 		{
 			cso_gui::StudioModel model;
 			model.Load(data);
+			bindExternalTextures(model, entry);
 
 			cso_gui::MdlConvertReport report;
 			const std::vector<uint8_t> result = cso_gui::ConvertModel2026ToV10(
@@ -2179,6 +2254,8 @@ void MainWindow::ConvertSelectedModelsToV10(const std::vector<PakTreeModel::Reso
 		}
 	}
 	progress.setValue(static_cast<int>(models.size()));
+	currentModelPakIndex_ = savedModelPakIndex;
+	currentModelNarIndex_ = savedModelNarIndex;
 
 	QStringList headline;
 	if (converted > 0)
@@ -5430,10 +5507,7 @@ void MainWindow::ShowBsp(const FoundEntry &ref, const std::vector<uint8_t> &data
 							texIndex < static_cast<int>(model->Textures().size()))
 						{
 							const auto &t = model->Textures()[static_cast<size_t>(texIndex)];
-							if (t.width > 0)
-								uScale = 1.0f / t.width;
-							if (t.height > 0)
-								vScale = 1.0f / t.height;
+							cso_gui::StudioModel::TexCoordScale(mesh, &t, uScale, vScale);
 							texChrome = (t.flags & 0x02) != 0;  // env-mapped
 							// Additive rule mirror (.mdl viewer): flag 0x20
 							// or a $0a_/$0b_/ef_ name prefix.

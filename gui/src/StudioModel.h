@@ -80,6 +80,14 @@ namespace cso_gui
 			std::string name;
 			std::vector<Triangle> triangles;
 			int skinref = 0;
+			// false (classic files): Triangle::s/t are in texels of the
+			// texture the mesh uses. true (version 2026): they are already
+			// 0..1 texture coordinates, independent of the texture's size --
+			// the .mdl often keeps only a 4x1 placeholder for a texture that
+			// lives in an external .dds, so a texel-based value would depend
+			// on which image is bound. Use StudioModel::TexCoordScale()
+			// instead of dividing by the texture size yourself.
+			bool uvNormalized = false;
 		};
 
 		// Up to four bone influences of one vertex (weights sum to 1).
@@ -138,6 +146,13 @@ namespace cso_gui
 			QImage image;  // ARGB32
 			Cutout cutout = Cutout::None;
 		};
+
+		// Factors that turn Triangle::s/t of `mesh` into 0..1 texture
+		// coordinates for the texture `tex` it is drawn with (nullptr = the
+		// texture is unknown). 1/size for classic texel coordinates, 1 for
+		// meshes whose coordinates are already normalised (uvNormalized).
+		static void TexCoordScale(const Mesh &mesh, const Texture *tex,
+			float &uScale, float &vScale);
 
 		struct Sequence
 		{

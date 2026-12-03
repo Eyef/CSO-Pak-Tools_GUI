@@ -214,6 +214,12 @@ namespace cso_gui
 		{
 			int skinRef = 0;
 			int numTris = 0;
+			// Range of OutModel::norms that belongs to this mesh. The classic
+			// format (and the engine / HLAM renderers) light the normals mesh
+			// by mesh: mesh k owns exactly norms [normStart, normStart + numNorms)
+			// and these ranges must tile the model's whole normal array.
+			int normStart = 0;
+			int numNorms = 0;
 			std::vector<std::uint8_t> commands;
 		};
 
@@ -492,6 +498,15 @@ namespace cso_gui
 				if (out.name.size() > 63)
 					out.name.resize(63);
 
+				// An external texture ("#<w><h>name.dds") whose file was not bound
+				// before the conversion is still its tiny embedded stub (4x1).
+				if (static_cast<long long>(width) * height <= 64)
+					report.warnings.push_back("texture '" + out.name + "' is only a " +
+						std::to_string(width) + "x" + std::to_string(height) +
+						" placeholder of an external texture that was not found; open the"
+						" archive/folder that contains it before converting, or the model"
+						" will have no real texture");
+
 				const bool masked = (texture.flags & kFlagMasked) != 0;
 				out.image = QuantizeRgba(rgba.data(), width, height, masked, settings.alphaThreshold,
 					settings.ditherTextures, settings.paletteRefineIterations);
@@ -563,6 +578,12 @@ namespace cso_gui
 				if (mesh.triangles.empty())
 					continue;
 
+				// Normals are private to a mesh (see OutMesh::normStart): the
+				// lookup is reset for every mesh, so a normal used by two
+				// meshes is stored twice, once in each mesh's range.
+				normLookup.clear();
+				const std::size_t normStart = out.norms.size();
+
 				const int skinRef = mesh.skinref;
 				if (skinRef < 0 || skinRef >= static_cast<int>(skinFamily.size()))
 					throw std::runtime_error("model '" + sub.name + "': submesh skin reference " +
@@ -572,12 +593,20 @@ namespace cso_gui
 					throw std::runtime_error("model '" + sub.name +
 						"': skin reference points to a missing texture");
 				const OutTexture &texture = textures[static_cast<std::size_t>(textureIndex)];
-				const float scaleS = texture.sourceWidth > 0
-					? static_cast<float>(texture.width) / static_cast<float>(texture.sourceWidth)
-					: 1.0f;
-				const float scaleT = texture.sourceHeight > 0
-					? static_cast<float>(texture.height) / static_cast<float>(texture.sourceHeight)
-					: 1.0f;
+				// Classic UVs are in texels of the source texture and follow it to
+				// the converted size. Version 2026 UVs are already 0..1 (the
+				// embedded texture may be a 4x1 stub of an external one), so
+				// the factor is simply the size of the texture written out.
+				const float scaleS = mesh.uvNormalized
+					? static_cast<float>(texture.width)
+					: (texture.sourceWidth > 0
+						? static_cast<float>(texture.width) / static_cast<float>(texture.sourceWidth)
+						: 1.0f);
+				const float scaleT = mesh.uvNormalized
+					? static_cast<float>(texture.height)
+					: (texture.sourceHeight > 0
+						? static_cast<float>(texture.height) / static_cast<float>(texture.sourceHeight)
+						: 1.0f);
 
 				std::unordered_map<std::uint64_t, int> cornerLookup;
 				std::vector<Corner> corners;
@@ -695,7 +724,14 @@ namespace cso_gui
 				}
 
 				if (triangles.empty())
+				{
+					// Nothing is written for this mesh, so its normals must not
+					// stay behind: they would belong to no mesh and shift the
+					// range of every following one.
+					out.norms.resize(normStart);
+					out.normBones.resize(normStart);
 					continue;
+				}
 
 				const std::vector<std::vector<int>> strips = BuildStrips(triangles, kMaxStripLength);
 
@@ -739,6 +775,8 @@ namespace cso_gui
 				OutMesh outMesh;
 				outMesh.skinRef = skinRef;
 				outMesh.numTris = static_cast<int>(triangles.size());
+				outMesh.normStart = static_cast<int>(normStart);
+				outMesh.numNorms = static_cast<int>(out.norms.size() - normStart);
 				for (const auto &strip : strips)
 				{
 					AppendI16(outMesh.commands, static_cast<std::int16_t>(strip.size()));
@@ -1058,8 +1096,14 @@ namespace cso_gui
 				WriteI32(out, record + 0, mesh.numTris);
 				WriteI32(out, record + 4, static_cast<std::int32_t>(commands));
 				WriteI32(out, record + 8, mesh.skinRef);
-				WriteI32(out, record + 12, static_cast<std::int32_t>(outModel.norms.size()));
-				WriteI32(out, record + 16, 0);
+				// numnorms = this mesh's own normals only (NOT the model's total:
+				// the renderers walk mesh.numnorms normals per mesh in sequence,
+				// so a total here reads far past the end of the normal array for
+				// every model with more than one mesh); normindex = byte offset
+				// of the first one.
+				WriteI32(out, record + 12, mesh.numNorms);
+				WriteI32(out, record + 16, static_cast<std::int32_t>(
+					norms + static_cast<std::size_t>(mesh.normStart) * 12));
 			}
 
 			WriteName(out, slot.record, 64, outModel.name);
@@ -1247,6 +1291,11 @@ namespace cso_gui
 						return "model normal bone index out of range";
 				}
 
+				// The renderers light normals mesh by mesh: mesh k covers the next
+				// mesh.numnorms entries of the model's normal array, so these ranges
+				// have to tile it exactly and a triangle may only use normals of its
+				// own mesh.
+				long long normCursor = 0;
 				for (std::int32_t k = 0; k < numMesh; ++k)
 				{
 					const std::size_t mesh = static_cast<std::size_t>(meshIndex) +
@@ -1254,8 +1303,13 @@ namespace cso_gui
 					const std::int32_t numTris = ReadI32(data, mesh + 0);
 					const std::int32_t commands = ReadI32(data, mesh + 4);
 					const std::int32_t skinRef = ReadI32(data, mesh + 8);
+					const std::int32_t meshNorms = ReadI32(data, mesh + 12);
 					if (numTris < 0 || commands < 0 || skinRef < 0 || skinRef >= h.numSkinRef)
 						return "mesh has invalid fields";
+					if (meshNorms < 0 || normCursor + meshNorms > numNorms)
+						return "mesh normal counts add up to more than the model's normals";
+					const long long meshNormFirst = normCursor;
+					normCursor += meshNorms;
 					std::size_t position = static_cast<std::size_t>(commands);
 					long long decoded = 0;
 					while (true)
@@ -1282,6 +1336,8 @@ namespace cso_gui
 								(static_cast<std::uint16_t>(data[corner + 3]) << 8));
 							if (vertex < 0 || vertex >= numVerts || normal < 0 || normal >= numNorms)
 								return "triangle references a vertex/normal that does not exist";
+							if (normal < meshNormFirst || normal >= meshNormFirst + meshNorms)
+								return "triangle uses a normal that belongs to another mesh";
 						}
 						position += static_cast<std::size_t>(vertices) * 8;
 						decoded += std::max(0, vertices - 2);
@@ -1289,6 +1345,8 @@ namespace cso_gui
 					if (decoded != numTris)
 						return "mesh triangle count does not match its command stream";
 				}
+				if (normCursor != numNorms)
+					return "mesh normal counts do not add up to the model's normals";
 			}
 		}
 		return {};
