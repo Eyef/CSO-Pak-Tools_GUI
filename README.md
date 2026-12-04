@@ -457,6 +457,14 @@ whole step.
     one encoding and some the other; shop scenes that stack a second skeleton
     in the same file keep the bone scales for that skeleton
     (`Sequence::uniformRotationScale`, `mdlScaledBones`).
+    Two details of the 2026 geometry that are easy to get wrong: UVs are
+    stored as 0..1 and kept that way (`StudioModel::Mesh::uvNormalized`,
+    `StudioModel::TexCoordScale`), because the embedded texture of a `#`
+    texture is a 4×1 stub whose size has nothing to do with the external
+    `.dds` that replaces it; and a mesh's submesh table `(skinRef, firstIndex,
+    indexCount)` is drawn exactly as stored — the ranges may overlap or leave
+    gaps (`v_lightningmelee`: 8 submeshes, 17 textures), so they are not
+    required to tile the index list.
     Some models only *name* a texture (CSO's own convention: a `#`-prefixed
     name, or a tiny placeholder image like 4×1) and ship the real pixels as
     a separate loose file elsewhere in the same pak — the tool searches
