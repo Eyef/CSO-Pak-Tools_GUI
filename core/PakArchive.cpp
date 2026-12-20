@@ -324,6 +324,11 @@ namespace
 	// The entry table is one continuous encrypted byte stream, not a sequence
 	// of independently encrypted fields. This reader decrypts 4-byte chunks and
 	// keeps leftover bytes for UTF-16 strings and later fields.
+	// Thrown by EntryReader when the supplied encrypted entry-table window
+	// ends before all entries are parsed; PakArchive::Load then reads a
+	// larger window instead of loading the whole .pak file.
+	struct EntryTableTruncated {};
+
 	class EntryReader
 	{
 	public:
@@ -385,7 +390,7 @@ namespace
 		void DecryptNextBlock()
 		{
 			if (encryptedOffset_ + available_.size() > encrypted_.size())
-				throw std::runtime_error("entry table is truncated");
+				throw EntryTableTruncated();
 
 			const auto encryptedBlock = encrypted_.subspan(encryptedOffset_, available_.size());
 			cipher_.DecryptBuffer(available_.data(), encryptedBlock.data(),
@@ -746,18 +751,28 @@ PakArchive PakArchive::Load(const std::filesystem::path &pakPath)
 	PakArchive archive;
 	archive.sourcePath_ = pakPath;
 	archive.sourceFilename_ = pakPath.filename().generic_u16string();
-	// The full file is only needed to parse the header and entry table;
-	// entry payloads are read on demand afterwards, so the buffer is
-	// released before returning.
-	std::vector<uint8_t> buffer = ReadFile(pakPath);
+
+	// Indexing a pak only needs its header and encrypted entry table; entry
+	// payloads are read on demand afterwards. Reading the whole file here
+	// pulled gigabytes from disk when a folder of paks was opened.
+	std::error_code sizeError;
+	const uint64_t fileSize64 = std::filesystem::file_size(pakPath, sizeError);
+	if (sizeError)
+		throw std::runtime_error("failed to read input file size: " + pakPath.string());
+	const size_t fileSize = static_cast<size_t>(fileSize64);
 
 	const size_t headerOffset = HeaderOffset(archive.sourceFilename_);
-	if (headerOffset + HeaderSize > buffer.size())
+	if (headerOffset + HeaderSize > fileSize)
 		throw std::runtime_error("pak is too small for header");
 
+	// Header and entry table both live near the start of the file, so one
+	// small read covers the usual case; larger tables are re-read below.
+	constexpr size_t InitialWindowSize = 32 * 1024;
+	std::vector<uint8_t> window = ReadRange(pakPath, 0,
+		std::min(fileSize, InitialWindowSize));
+
 	std::array<uint8_t, HeaderSize> header = {};
-	std::ranges::copy_n(
-		buffer.begin() + static_cast<std::ptrdiff_t>(headerOffset),
+	std::ranges::copy_n(window.begin() + static_cast<std::ptrdiff_t>(headerOffset),
 		HeaderSize,
 		header.begin());
 	DecryptAligned(header, GenerateHeaderKey(archive.sourceFilename_));
@@ -769,40 +784,59 @@ PakArchive PakArchive::Load(const std::filesystem::path &pakPath)
 		throw std::runtime_error("invalid pak header or wrong source filename");
 
 	const size_t entriesOffset = EntriesOffset(archive.sourceFilename_, headerOffset);
-	if (entriesOffset >= buffer.size())
+	if (entriesOffset >= fileSize)
 		throw std::runtime_error("entry table offset is outside pak");
 
-	EntryReader reader({ buffer.data() + entriesOffset,
-		buffer.size() - entriesOffset }, GenerateEntriesKey(archive.sourceFilename_));
-	archive.entries_.reserve(entryCount);
-
-	for (uint32_t i = 0; i < entryCount; ++i)
+	std::vector<uint8_t> entriesBuffer(
+		window.begin() + static_cast<std::ptrdiff_t>(entriesOffset), window.end());
+	for (;;)
 	{
-		// Entry records are variable-length because the UTF-16 path is inline.
-		const uint32_t pathLength = reader.ReadU32();
-		if (pathLength > MaxPathChars)
-			throw std::runtime_error("entry path is too long");
+		try
+		{
+			archive.entries_.clear();
+			archive.entries_.reserve(entryCount);
+			EntryReader reader(entriesBuffer, GenerateEntriesKey(archive.sourceFilename_));
 
-		Entry entry;
-		entry.path = reader.ReadString(pathLength);
-		entry.entryChecksum = reader.ReadU32();
-		entry.type = reader.ReadU32();
-		entry.fileOffset = reader.ReadU32();
-		entry.realSize = reader.ReadU32();
-		entry.packedSize = reader.ReadU32();
-		for (auto &word : entry.baseKey)
-			word = reader.ReadU32();
+			for (uint32_t i = 0; i < entryCount; ++i)
+			{
+				// Entry records are variable-length because the UTF-16 path is inline.
+				const uint32_t pathLength = reader.ReadU32();
+				if (pathLength > MaxPathChars)
+					throw std::runtime_error("entry path is too long");
 
-		if (entry.entryChecksum != CalculateEntryChecksum(entry))
-			throw std::runtime_error("invalid entry checksum: " + Utf16ToUtf8(entry.path));
+				Entry entry;
+				entry.path = reader.ReadString(pathLength);
+				entry.entryChecksum = reader.ReadU32();
+				entry.type = reader.ReadU32();
+				entry.fileOffset = reader.ReadU32();
+				entry.realSize = reader.ReadU32();
+				entry.packedSize = reader.ReadU32();
+				for (auto &word : entry.baseKey)
+					word = reader.ReadU32();
 
-		archive.entries_.push_back(entry);
+				if (entry.entryChecksum != CalculateEntryChecksum(entry))
+					throw std::runtime_error("invalid entry checksum: " + Utf16ToUtf8(entry.path));
+
+				archive.entries_.push_back(entry);
+			}
+
+			// Data starts after the encrypted entry stream and is aligned to 0x400 bytes.
+			archive.dataStartOffset_ = AlignUp(entriesOffset + reader.EncryptedOffset(), DataBlockSize);
+			if (archive.dataStartOffset_ > fileSize)
+				throw std::runtime_error("data start offset is outside pak");
+			break;
+		}
+		catch (const EntryTableTruncated &)
+		{
+			const size_t have = entriesBuffer.size();
+			const size_t remaining = fileSize - entriesOffset;
+			if (have >= remaining)
+				throw std::runtime_error("entry table is truncated");
+			const size_t want = std::min(remaining,
+				std::max(have * 4, have + 64 * 1024));
+			entriesBuffer = ReadRange(pakPath, entriesOffset, want);
+		}
 	}
-
-	// Data starts after the encrypted entry stream and is aligned to 0x400 bytes.
-	archive.dataStartOffset_ = AlignUp(entriesOffset + reader.EncryptedOffset(), DataBlockSize);
-	if (archive.dataStartOffset_ > buffer.size())
-		throw std::runtime_error("data start offset is outside pak");
 
 	return archive;
 }
