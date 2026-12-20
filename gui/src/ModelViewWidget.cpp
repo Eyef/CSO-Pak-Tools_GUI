@@ -9,13 +9,28 @@
 #include <QVector3D>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <string>
 
 // GL_MAX (blend equation) is GL 1.4 and not exposed by every platform's
 // base GL header (Windows' gl.h is 1.1).
 #ifndef GL_MAX
 #define GL_MAX 0x8008
+#endif
+#ifndef GL_CLAMP_TO_EDGE
+#define GL_CLAMP_TO_EDGE 0x812F
+#endif
+#ifndef GL_TEXTURE_CUBE_MAP
+#define GL_TEXTURE_CUBE_MAP 0x8513
+#endif
+#ifndef GL_TEXTURE_CUBE_MAP_POSITIVE_X
+#define GL_TEXTURE_CUBE_MAP_POSITIVE_X 0x8515
+#endif
+#ifndef GL_RGBA8
+#define GL_RGBA8 0x8058
 #endif
 
 namespace cso_gui
@@ -34,14 +49,17 @@ in vec3 aNormal;
 in vec2 aTexCoord;
 uniform mat4 uMvp;
 uniform mat4 uNormalMatrix;
+uniform mat4 uViewModel;
 uniform float uUseTex;
 out vec3 vNormal;
 out vec2 vTexCoord;
+out vec3 vEyePos;
 void main()
 {
 	gl_Position = uMvp * vec4(aPosition, 1.0);
 	vNormal = mat3(uNormalMatrix) * aNormal;
 	vTexCoord = aTexCoord;
+	vEyePos = (uViewModel * vec4(aPosition, 1.0)).xyz;
 }
 )";
 
@@ -49,8 +67,13 @@ void main()
 #version 330 core
 in vec3 vNormal;
 in vec2 vTexCoord;
+in vec3 vEyePos;
 uniform sampler2D uTexture;
+uniform samplerCube uEnvCube;
+uniform mat4 uEnvMatrix;
 uniform float uUseTex;
+uniform float uUseEnv;
+uniform float uEnvAddBright;
 uniform vec3 uLightDir;
 uniform vec3 uFillLightDir;
 uniform vec4 uColor;
@@ -83,6 +106,15 @@ void main()
 	// them at their own texture brightness instead of modulating by scene
 	// lighting, which would incorrectly dim or tint them.
 	vec3 shaded = mix(base.rgb * light, base.rgb, uUnlit);
+	// CSO environment map ("$20@NNN" / "@NNN" textures): the reflection
+	// vector is computed in eye space (camera at the origin), rotated back
+	// to model axes with Z negated, and multiplies the shaded diffuse.
+	if (uUseEnv > 0.5)
+	{
+		vec3 refl = reflect(normalize(vEyePos), n);
+		vec3 envDir = (uEnvMatrix * vec4(refl, 0.0)).xyz;
+		shaded = (shaded + vec3(uEnvAddBright)) * texture(uEnvCube, envDir).rgb;
+	}
 	if (uAlphaMode > 1.5)
 	{
 		vec3 glow = shaded * base.a;
@@ -96,6 +128,64 @@ void main()
 )";
 	}
 
+	struct EnvMapFallback
+	{
+		int id;
+		const char *cubeName;
+	};
+
+	// Values of the retail shader/env.txt mapping (hw.dll). addBright is 0
+	// in every retail @NNN material.
+	constexpr EnvMapFallback kEnvMapFallbacks[] =
+	{
+		{ 0, "env0" }, { 1, "office" }, { 2, "cx2" }, { 3, "cx3" }, { 4, "wm" },
+		{ 5, "blue" }, { 6, "trophy_" }, { 7, "red" }, { 8, "crom" },
+	};
+
+	const char *EnvCubeNameForToken(int token, float &addBright)
+	{
+		addBright = 0.0f;
+		for (const auto &entry : kEnvMapFallbacks)
+			if (entry.id == token)
+				return entry.cubeName;
+		return nullptr;
+	}
+
+	// Destination texel of source texel (row y, column x) for each face, in
+	// face order rt, bk, lf, ft, up, dn (the engine's cube-face transform).
+	int CubeFaceDestIndex(int face, int y, int x, int n)
+	{
+		switch (face)
+		{
+		case 1: return (n - 1 - y) * n + x;                    // bk: vertical flip
+		case 2: return (n - 1 - x) * n + (n - 1 - y);          // lf: anti-transpose
+		case 3: return y * n + (n - 1 - x);                    // ft: horizontal flip
+		default: return x * n + y;                             // rt, up, dn: transpose
+		}
+	}
+
+	QImage BuildEnvCubeFace(const QImage &source, int face, int n)
+	{
+		const QImage rgba = source.convertToFormat(QImage::Format_RGBA8888);
+		QImage result(n, n, QImage::Format_RGBA8888);
+		const int sw = rgba.width(), sh = rgba.height();
+		for (int y = 0; y < n; ++y)
+		{
+			const uchar *srcRow = rgba.constScanLine(y * sh / n);
+			for (int x = 0; x < n; ++x)
+			{
+				const uchar *src = srcRow + (x * sw / n) * 4;
+				const int di = CubeFaceDestIndex(face, y, x, n);
+				uchar *dst = result.scanLine(di / n) + (di % n) * 4;
+				dst[0] = src[0];
+				dst[1] = src[1];
+				dst[2] = src[2];
+				dst[3] = src[3];
+			}
+		}
+		return result;
+	}
+
 	ModelViewWidget::ModelViewWidget(QWidget *parent)
 		: QOpenGLWidget(parent)
 	{
@@ -105,6 +195,68 @@ void main()
 	ModelViewWidget::~ModelViewWidget()
 	{
 		// QOpenGLWidget cleans up its context; our buffers are child objects.
+		if (!envCubeTextures_.empty() && context() && isValid())
+		{
+			makeCurrent();
+			for (auto &entry : envCubeTextures_)
+			{
+				if (entry.second != 0)
+					glDeleteTextures(1, &entry.second);
+			}
+			doneCurrent();
+		}
+	}
+
+	void ModelViewWidget::SetEnvImageLoader(std::function<QImage(const QString &)> loader)
+	{
+		envImageLoader_ = std::move(loader);
+	}
+
+	GLuint ModelViewWidget::GetEnvCubeTexture(const std::string &cubeName)
+	{
+		const auto cached = envCubeTextures_.find(cubeName);
+		if (cached != envCubeTextures_.end())
+			return cached->second;
+
+		auto failed = [&]() -> GLuint
+		{
+			envCubeTextures_.emplace(cubeName, 0);
+			return 0;
+		};
+		if (!envImageLoader_ || cubeName.empty())
+			return failed();
+
+		constexpr int n = 128;
+		static const char *const kFaceSuffixes[6] = { "rt", "bk", "lf", "ft", "up", "dn" };
+		std::array<QImage, 6> faces;
+		for (int face = 0; face < 6; ++face)
+		{
+			const QString path = QStringLiteral("gfx/env/%1%2.tga")
+				.arg(QString::fromStdString(cubeName), QLatin1String(kFaceSuffixes[face]));
+			const QImage source = envImageLoader_(path);
+			if (source.isNull())
+				return failed();
+			faces[static_cast<size_t>(face)] = BuildEnvCubeFace(source, face, n);
+		}
+
+		GLuint texture = 0;
+		glGenTextures(1, &texture);
+		if (texture == 0)
+			return failed();
+		glBindTexture(GL_TEXTURE_CUBE_MAP, texture);
+		for (int face = 0; face < 6; ++face)
+		{
+			glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, 0, GL_RGBA8, n, n, 0,
+				GL_RGBA, GL_UNSIGNED_BYTE, faces[static_cast<size_t>(face)].constBits());
+		}
+		glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+		glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+		envCubeTextures_.emplace(cubeName, texture);
+		return texture;
 	}
 
 	void ModelViewWidget::SetModel(std::shared_ptr<StudioModel> model)
@@ -125,6 +277,7 @@ void main()
 		wireframe_ = false;
 		gpuBuilt_ = false;
 		additiveOverrides_.clear();
+		uvOverride_.clear();
 		// Rest reference pose faces -Y (the default camera at yaw=0 on the +X
 		// side sees the character's right profile, +Y side is the back). Orbit
 		// to the -Y side so the rest pose opens front-facing, matching the
@@ -384,6 +537,26 @@ void main()
 		update();
 	}
 
+	void ModelViewWidget::SetTextureUvOverride(int index, int width, int height)
+	{
+		if (index < 0 || width <= 0 || height <= 0)
+			return;
+		if (static_cast<int>(uvOverride_.size()) <= index)
+			uvOverride_.resize(static_cast<size_t>(index) + 1);
+		uvOverride_[static_cast<size_t>(index)] = QSize(width, height);
+		gpuBuilt_ = false;
+		update();
+	}
+
+	void ModelViewWidget::ClearTextureUvOverrides()
+	{
+		if (uvOverride_.empty())
+			return;
+		uvOverride_.clear();
+		gpuBuilt_ = false;
+		update();
+	}
+
 	int ModelViewWidget::SequenceCount() const
 	{
 		return model_ ? static_cast<int>(model_->Sequences().size()) : 0;
@@ -542,6 +715,11 @@ void main()
 
 		mvpLoc_ = program_->uniformLocation("uMvp");
 		normalMatrixLoc_ = program_->uniformLocation("uNormalMatrix");
+		viewModelMatrixLoc_ = program_->uniformLocation("uViewModel");
+		envMatrixLoc_ = program_->uniformLocation("uEnvMatrix");
+		useEnvLoc_ = program_->uniformLocation("uUseEnv");
+		envCubeLoc_ = program_->uniformLocation("uEnvCube");
+		envAddBrightLoc_ = program_->uniformLocation("uEnvAddBright");
 		lightDirLoc_ = program_->uniformLocation("uLightDir");
 		fillLightDirLoc_ = program_->uniformLocation("uFillLightDir");
 		unlitLoc_ = program_->uniformLocation("uUnlit");
@@ -617,8 +795,21 @@ void main()
 				float uScale = 1.0f, vScale = 1.0f;
 				if (texIndex >= 0 && texIndex < static_cast<int>(model_->Textures().size()))
 				{
-					StudioModel::TexCoordScale(mesh,
-						&model_->Textures()[static_cast<size_t>(texIndex)], uScale, vScale);
+					const StudioModel::Texture &source = model_->Textures()[static_cast<size_t>(texIndex)];
+					if (texIndex < static_cast<int>(uvOverride_.size()) &&
+						uvOverride_[static_cast<size_t>(texIndex)].width() > 0 &&
+						uvOverride_[static_cast<size_t>(texIndex)].height() > 0)
+					{
+						// The replacement image keeps its own width/height (so
+						// the texture panel shows the real picture), but the
+						// game divides UVs by the hand table's coordinate size.
+						StudioModel::Texture adjusted = source;
+						adjusted.width = uvOverride_[static_cast<size_t>(texIndex)].width();
+						adjusted.height = uvOverride_[static_cast<size_t>(texIndex)].height();
+						StudioModel::TexCoordScale(mesh, &adjusted, uScale, vScale);
+					}
+					else
+						StudioModel::TexCoordScale(mesh, &source, uScale, vScale);
 				}
 				auto gpu = std::make_unique<GpuMesh>();
 				gpu->texture = texIndex;
@@ -626,6 +817,21 @@ void main()
 				gpu->chrome = texIndex >= 0 &&
 					texIndex < static_cast<int>(model_->Textures().size()) &&
 					(model_->Textures()[static_cast<size_t>(texIndex)].flags & 0x02) != 0;
+				if (texIndex >= 0 && texIndex < static_cast<int>(model_->Textures().size()))
+				{
+					const auto &matTex = model_->Textures()[static_cast<size_t>(texIndex)];
+					gpu->fullbright = matTex.fullbright;
+					gpu->twoSided = matTex.twoSided;
+					if (!gpu->chrome && matTex.envMapToken >= 0)
+					{
+						float addBright = 0.0f;
+						if (const char *cubeName = EnvCubeNameForToken(matTex.envMapToken, addBright))
+						{
+							gpu->envCube = GetEnvCubeTexture(cubeName);
+							gpu->envAddBright = addBright;
+						}
+					}
+				}
 				gpu->count = static_cast<GLsizei>(mesh.triangles.size() * 3);
 				gpu->verts.reserve(static_cast<size_t>(gpu->count) * 8);
 				for (const auto &tri : mesh.triangles)
@@ -718,22 +924,30 @@ void main()
 		if (firstPerson)
 			model.translate(0.0f, 0.0f, -1.0f);
 
+		QMatrix4x4 flipZ;
+		flipZ.scale(1.0f, 1.0f, -1.0f);
+
 		if (firstPerson)
 		{
 			QMatrix4x4 view;
 			view.lookAt(QVector3D(0, 0, 0), QVector3D(1, 0, 0), QVector3D(0, 0, 1));
 			const QMatrix4x4 mvp = projection * view * model;
 			bool invertible = false;
-			const QMatrix4x4 normalFinal = (view * model).inverted(&invertible).transposed();
+			const QMatrix4x4 viewModel = view * model;
+			const QMatrix4x4 normalFinal = viewModel.inverted(&invertible).transposed();
+			const QMatrix4x4 envFinal = flipZ * viewModel.inverted(&invertible);
 			QMatrix4x4 lightRotation;
 			lightRotation.rotate(lightPitch_, 1.0f, 0.0f, 0.0f);
 			lightRotation.rotate(lightYaw_, 0.0f, 1.0f, 0.0f);
 			program_->bind();
 			program_->setUniformValue(mvpLoc_, mvp);
 			program_->setUniformValue(normalMatrixLoc_, normalFinal);
+			program_->setUniformValue(viewModelMatrixLoc_, viewModel);
+			program_->setUniformValue(envMatrixLoc_, envFinal);
 			program_->setUniformValue(lightDirLoc_, lightRotation.mapVector(QVector3D(0.4f, 0.6f, 1.0f)));
 			program_->setUniformValue(fillLightDirLoc_, lightRotation.mapVector(QVector3D(-0.5f, -0.3f, 0.6f)));
 			program_->setUniformValue(texLoc_, 0);
+			program_->setUniformValue(envCubeLoc_, 1);
 			program_->release();
 			return;
 		}
@@ -760,6 +974,7 @@ void main()
 		bool invertible = false;
 		const QMatrix4x4 normalMatrix = view * model;
 		const QMatrix4x4 normalFinal = normalMatrix.inverted(&invertible).transposed();
+		const QMatrix4x4 envFinal = flipZ * normalMatrix.inverted(&invertible);
 
 		// Both lights are defined directly in view/camera space (not
 		// transformed by the model or view matrices), so they stay fixed
@@ -776,9 +991,12 @@ void main()
 		program_->bind();
 		program_->setUniformValue(mvpLoc_, mvp);
 		program_->setUniformValue(normalMatrixLoc_, normalFinal);
+		program_->setUniformValue(viewModelMatrixLoc_, normalMatrix);
+		program_->setUniformValue(envMatrixLoc_, envFinal);
 		program_->setUniformValue(lightDirLoc_, keyLight);
 		program_->setUniformValue(fillLightDirLoc_, fillLight);
 		program_->setUniformValue(texLoc_, 0);
+		program_->setUniformValue(envCubeLoc_, 1);
 		program_->release();
 	}
 
@@ -822,10 +1040,28 @@ void main()
 		const auto bindMeshTexture = [&](const std::unique_ptr<GpuMesh> &gpu)
 		{
 			program_->setUniformValue(chromeLoc_, gpu->chrome ? 1.0f : 0.0f);
+			const bool useEnv = !wireframe_ && gpu->envCube != 0;
+			program_->setUniformValue(useEnvLoc_, useEnv ? 1.0f : 0.0f);
+			program_->setUniformValue(envAddBrightLoc_, gpu->envAddBright);
+			glActiveTexture(GL_TEXTURE1);
+			glBindTexture(GL_TEXTURE_CUBE_MAP, useEnv ? gpu->envCube : 0);
+			glActiveTexture(GL_TEXTURE0);
 			if (gpu->texture >= 0 && gpu->texture < static_cast<int>(textures_.size()) && !wireframe_)
 				textures_[static_cast<size_t>(gpu->texture)]->bind(0);
 			else if (!textures_.empty())
 				textures_[0]->bind(0);
+		};
+
+		const auto drawGpuMesh = [&](const std::unique_ptr<GpuMesh> &gpu)
+		{
+			const bool twoSided = gpu->twoSided && !wireframe_;
+			if (twoSided)
+				glDisable(GL_CULL_FACE);
+			gpu->vao.bind();
+			glDrawArrays(GL_TRIANGLES, 0, gpu->count);
+			gpu->vao.release();
+			if (twoSided)
+				glEnable(GL_CULL_FACE);
 		};
 
 		// Opaque pass: everything except additive-flagged (glow/particle FX)
@@ -841,9 +1077,8 @@ void main()
 			}
 
 			bindMeshTexture(gpu);
-			gpu->vao.bind();
-			glDrawArrays(GL_TRIANGLES, 0, gpu->count);
-			gpu->vao.release();
+			program_->setUniformValue(unlitLoc_, gpu->fullbright ? 1.0f : 0.0f);
+			drawGpuMesh(gpu);
 		}
 
 		// Additive pass: STUDIO_NF_ADDITIVE textures (fire, glow, particle FX)
@@ -877,9 +1112,7 @@ void main()
 					continue;
 
 				bindMeshTexture(gpu);
-				gpu->vao.bind();
-				glDrawArrays(GL_TRIANGLES, 0, gpu->count);
-				gpu->vao.release();
+				drawGpuMesh(gpu);
 			}
 
 			program_->setUniformValue(unlitLoc_, 0.0f);

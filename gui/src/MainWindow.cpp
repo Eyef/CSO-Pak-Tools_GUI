@@ -10,8 +10,10 @@
 #include <QAbstractTextDocumentLayout>
 #include <QAction>
 #include <QApplication>
+#include <QTimer>
 #include <QBuffer>
 #include <QByteArrayView>
+#include <QCompleter>
 #include <QMatrix4x4>
 #include <QDir>
 #include <QDirIterator>
@@ -379,6 +381,20 @@ void MainWindow::BuildUi()
 
 	modelView_ = new cso_gui::ModelViewWidget;
 	modelView_->setMinimumSize(300, 300);
+	modelView_->SetEnvImageLoader([this](const QString &path) -> QImage
+	{
+		const FoundEntry entry = FindArchiveEntryByPath(path);
+		if (!entry.valid())
+			return {};
+		try
+		{
+			return DecodeImageData(entry.extract(), entry.extension());
+		}
+		catch (const std::exception &)
+		{
+			return {};
+		}
+	});
 
 	modelControlsContainer_ = new QWidget;
 	auto *modelControlsLayout = new QVBoxLayout(modelControlsContainer_);
@@ -476,6 +492,85 @@ void MainWindow::BuildUi()
 	lightLayout->addWidget(lightPitchSlider_);
 	lightLayout->addWidget(resetLightButton);
 
+	// CSO reskin panel: the game's weapon paints and character hand textures.
+	// Persistent (like Camera/Lighting) so the chosen paint/character can be
+	// carried over when another model is opened; only the list contents are
+	// refilled per model.
+	reskinBox_ = new QGroupBox(tr("Weapon paint / hands"));
+	auto *reskinLayout = new QVBoxLayout(reskinBox_);
+	reskinPaintCombo_ = new QComboBox;
+	reskinPaintCombo_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+	reskinHandsCombo_ = new QComboBox;
+	reskinHandsCombo_->setEditable(true);
+	reskinHandsCombo_->setInsertPolicy(QComboBox::NoInsert);
+	reskinHandsCombo_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+	if (QCompleter *handsCompleter = new QCompleter(reskinHandsCombo_->model(), reskinHandsCombo_))
+	{
+		handsCompleter->setCaseSensitivity(Qt::CaseInsensitive);
+		handsCompleter->setCompletionMode(QCompleter::PopupCompletion);
+		handsCompleter->setFilterMode(Qt::MatchContains);
+		reskinHandsCombo_->setCompleter(handsCompleter);
+	}
+	auto *reskinReload = new QPushButton(tr("Reload tables"));
+
+	connect(reskinPaintCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
+		this, &MainWindow::OnReskinPaintChanged);
+	connect(reskinHandsCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
+		this, &MainWindow::OnReskinHandsChanged);
+	// Typing in the editable hands box filters the list; Enter applies the
+	// matching entry (by resource name, or the first label containing the
+	// text) or the typed resource name as-is. While typing, the current
+	// selection only changes when an entry is committed, so the visible text
+	// cannot disagree with the applied texture.
+	connect(reskinHandsCombo_->lineEdit(), &QLineEdit::returnPressed, this, [this]()
+		{
+			const QString typed = reskinHandsCombo_->currentText().trimmed();
+			if (typed.isEmpty())
+				return;
+			int match = -1;
+			for (int i = 0; i < reskinHandsCombo_->count(); ++i)
+			{
+				if (reskinHandsCombo_->itemData(i).toString().compare(
+					typed, Qt::CaseInsensitive) == 0)
+				{
+					match = i;
+					break;
+				}
+			}
+			if (match < 0)
+			{
+				for (int i = 0; i < reskinHandsCombo_->count(); ++i)
+				{
+					if (reskinHandsCombo_->itemText(i).contains(typed, Qt::CaseInsensitive))
+					{
+						match = i;
+						break;
+					}
+				}
+			}
+			if (match >= 0)
+			{
+				const QSignalBlocker blocker(reskinHandsCombo_);
+				reskinHandsCombo_->setCurrentIndex(match);
+				reskinHandsCombo_->setEditText(reskinHandsCombo_->itemText(match));
+				selectedHandsResource_ = reskinHandsCombo_->itemData(match).toString();
+				ApplyReskin();
+				return;
+			}
+			selectedHandsResource_ = typed;
+			ApplyReskin();
+		});
+	connect(reskinReload, &QPushButton::clicked, this, &MainWindow::OnReskinReload);
+
+	reskinLayout->addWidget(new QLabel(tr("Weapon paint")));
+	reskinLayout->addWidget(reskinPaintCombo_);
+	reskinLayout->addWidget(new QLabel(tr("Character hands")));
+	reskinLayout->addWidget(reskinHandsCombo_);
+	reskinLayout->addWidget(reskinReload);
+	reskinBox_->setVisible(false);
+	reskinInfoText_ = tr("No paint or hands selected.");
+	UpdateReskinTooltip();
+
 	auto *modelRightPanel = new QWidget;
 	auto *modelRightPanelLayout = new QVBoxLayout(modelRightPanel);
 	modelRightPanelLayout->setContentsMargins(0, 0, 0, 0);
@@ -483,6 +578,7 @@ void MainWindow::BuildUi()
 	modelRightPanelLayout->addWidget(resetViewButton);
 	modelRightPanelLayout->addWidget(saveModelShotButton);
 	modelRightPanelLayout->addWidget(lightBox);
+	modelRightPanelLayout->addWidget(reskinBox_);
 	modelRightPanelLayout->addWidget(modelControlsScroll, 1);
 
 	auto *modelSplitter = new QSplitter(Qt::Horizontal);
@@ -753,6 +849,25 @@ void MainWindow::BuildMenusAndToolbar()
 	searchNeighborSeqAction_->setChecked(searchNeighborSeq_);
 	connect(searchNeighborSeqAction_, &QAction::toggled, this,
 		&MainWindow::OnSearchNeighborSeqToggled);
+
+	searchNeighborTablesAction_ = viewMenu->addAction(
+		tr("Search neighbouring archives for game tables (weapon paints, hands)"));
+	searchNeighborTablesAction_->setCheckable(true);
+	searchNeighborTablesAction_->setToolTip(tr(
+		"Weapon paints and character hand textures are listed in tables that "
+		"often live in another .pak/.nar of the install. On (default): when the "
+		"loaded archives lack the tables or the images they reference, the "
+		"neighbouring archives are opened once (hidden from the tree) to find "
+		"them (about a second for a full Packer folder). "
+		"Off: only the archives loaded right now are searched. "
+		"Applies to the next archive set you open."));
+	{
+		const QSettings settings;
+		searchNeighborTables_ = settings.value(QStringLiteral("searchNeighborTables"), true).toBool();
+	}
+	searchNeighborTablesAction_->setChecked(searchNeighborTables_);
+	connect(searchNeighborTablesAction_, &QAction::toggled, this,
+		&MainWindow::OnSearchNeighborTablesToggled);
 
 	// BSP viewer: skybox on/off. Off by default -- the sky faces enclose
 	// parts of the level (rooftops, grates, side walls) and hide the map when
@@ -1114,6 +1229,7 @@ void MainWindow::LoadPaks(const QStringList &paths, bool autoNar)
 	neighborArchives_.clear();
 	neighborNarArchives_.clear();
 	neighborArchivesScanned_ = false;
+	neighborArchivesScanCanceled_ = false;
 	externalSeqInfo_.clear();
 	externalSeqBase_.clear();
 	wadImageCache_.clear();
@@ -1121,6 +1237,14 @@ void MainWindow::LoadPaks(const QStringList &paths, bool autoNar)
 
 	RebuildTreeViews();
 	treeView_->expandToDepth(0);
+
+	// The paint/tattoo tables live in the game archives; read them once for
+	// this archive set (a missing table simply leaves the lists empty).
+	// Build the path index first so table and tattoo-path lookups are
+	// dictionary lookups instead of scans over every entry.
+	BuildPathIndex();
+	LoadSkinTables();
+	RefreshReskinCombos();
 
 	extractAllAction_->setEnabled(true);
 	extractSelectedAction_->setEnabled(true);
@@ -1203,6 +1327,18 @@ void MainWindow::OnSearchNeighborSeqToggled(bool on)
 			"(applies to the next model you open).")
 		: tr("External animations (.seq) will only be searched in the loaded archives "
 			"(applies to the next model you open)."), 6000);
+}
+
+void MainWindow::OnSearchNeighborTablesToggled(bool on)
+{
+	searchNeighborTables_ = on;
+	QSettings settings;
+	settings.setValue(QStringLiteral("searchNeighborTables"), on);
+	statusBar()->showMessage(on
+		? tr("Game tables will also be searched in neighbouring archives "
+			"(applies to the next archive set you open).")
+		: tr("Game tables will only be searched in the archives loaded right now "
+			"(applies to the next archive set you open)."), 6000);
 }
 
 size_t MainWindow::TotalEntryCount() const
@@ -2801,6 +2937,12 @@ void MainWindow::ShowModel(const FoundEntry &ref, const std::vector<uint8_t> &da
 	catch (const std::exception &ex)
 	{
 		currentModel_.reset();
+		originalTextures_.clear();
+		reskinModifiedTextures_.clear();
+		reskinUvApplied_ = false;
+		handBodyPart_ = -1;
+		handBodyCombo_ = nullptr;
+		handSubGender_.clear();
 		externalTextureSources_.clear();
 		externalSeqInfo_.clear();
 		externalSeqBase_.clear();
@@ -2837,15 +2979,621 @@ void MainWindow::ShowModel(const FoundEntry &ref, const std::vector<uint8_t> &da
 	const bool firstPerson = fileName.startsWith(QStringLiteral("v_"), Qt::CaseInsensitive);
 	currentModel_ = model;
 	modelScreenshotBase_ = QFileInfo(fileName).completeBaseName();
+	// Save the model after external textures have been resolved but before
+	// any paint/hand replacement, so "None" restores exactly this state.
+	originalTextures_ = model->Textures();
+	reskinModifiedTextures_.clear();
+	reskinUvApplied_ = false;
+
+	// The paint choice follows the user to the next model that has it.
+	if (selectedPaintId_ != 0)
+	{
+		bool hasPaint = false;
+		for (const auto &paint : skinTables_.paintsFor(fileName))
+		{
+			if (paint.id == selectedPaintId_)
+			{
+				hasPaint = true;
+				break;
+			}
+		}
+		if (!hasPaint)
+			selectedPaintId_ = 0;
+	}
+
 	modelView_->SetModel(model, firstPerson);
 	modelCameraCombo_->blockSignals(true);
 	modelCameraCombo_->setCurrentIndex(firstPerson ? 1 : 0);
 	modelCameraCombo_->blockSignals(false);
 	modelFovSpin_->setEnabled(firstPerson);
 	modelCameraBox_->setVisible(firstPerson);
+	reskinBox_->setVisible(firstPerson);
+	RefreshReskinCombos();
+	// Build the bodypart controls first: ApplyReskin needs to know which
+	// submodel is the male and which is the female hand model.
 	RebuildModelControls();
+	ApplyReskin();
 
 	stack_->setCurrentWidget(modelPageContainer_);
+}
+
+void MainWindow::LoadSkinTables()
+{
+	// Lookups below rely on the dictionary; in the normal load flow it was
+	// just built by LoadPaks, but "Reload tables" can arrive without it.
+	if (pathIndex_.empty() && (HasArchives() || !neighborArchives_.empty() || !neighborNarArchives_.empty()))
+		BuildPathIndex();
+
+	// The archive set the user actually opened stays the only one visible in
+	// the tree. With neighbour search on (View menu, default), neighbouring
+	// archives are also consulted: first to find the tables here, and later
+	// (lazily, in ResolveExternalTextures / ApplyReskin) to find the images
+	// the tables and models name. They are opened hidden from the tree, so
+	// "Open Archive" still shows only the selected file's contents.
+	if (searchNeighborTables_)
+	{
+		const QString paintTableName = QStringLiteral("resource/WeaponPaint/WeaponPaint_Texture.csv");
+		const QString tattoTableName = QStringLiteral("gfx/tattoo/tattoo.cso");
+		const FoundEntry foundTattoo = FindGameTable(tattoTableName);
+		const FoundEntry foundPaint = FindGameTable(paintTableName);
+		// Some roots (dstrike, estrike) ship a much shorter, outdated tattoo
+		// table. If we only see one of those, the rest of the install is still
+		// needed to get the full character list and the paint table.
+		uint64_t tattooSize = 0;
+		if (foundTattoo.pakEntry != nullptr)
+			tattooSize = foundTattoo.pakEntry->realSize;
+		else if (foundTattoo.narEntry != nullptr)
+			tattooSize = foundTattoo.narEntry->extractedSize;
+		if (!foundTattoo.valid() || !foundPaint.valid() || tattooSize < 1024)
+			EnsureNeighborArchivesLoaded(true);
+	}
+
+	// Read one game-path entry as text. Encrypted ".cso" tables get the same
+	// second TEA layer removed as the normal .cso preview does; DecodeText
+	// handles BOMs and (on Windows) EUC-KR Korean names.
+	auto readText = [this](const QString &path) -> QString
+	{
+		const FoundEntry entry = FindGameTable(path);
+		if (!entry.valid())
+			return {};
+		std::vector<uint8_t> data;
+		try
+		{
+			data = entry.extract();
+		}
+		catch (const std::exception &)
+		{
+			return {};
+		}
+		if (path.endsWith(QStringLiteral(".cso"), Qt::CaseInsensitive))
+		{
+			cso_pak::CsoDecoder::Decrypt(data);
+			while (!data.empty() && data.back() == 0)
+				data.pop_back();
+		}
+		return DecodeText(data);
+	};
+	auto firstText = [&](const QStringList &paths) -> QString
+	{
+		for (const QString &path : paths)
+		{
+			const QString text = readText(path);
+			if (!text.isEmpty())
+				return text;
+		}
+		return {};
+	};
+
+	// Item names come from the game's English resource/Item.csv; the
+	// program is English-only, so no locale text file is consulted.
+	const QString paintText = firstText({
+		QStringLiteral("resource/WeaponPaint/WeaponPaint_Texture.csv"),
+		QStringLiteral("resource/WeaponPaint/WeaponPaint_Texture.cso") });
+	const QString tattooText = firstText({
+		QStringLiteral("gfx/tattoo/tattoo.cso"),
+		QStringLiteral("gfx/tattoo/tattoo.csv") });
+	const QString itemText = firstText({
+		QStringLiteral("resource/Item.csv"),
+		QStringLiteral("resource/Item.cso") });
+
+	// The list of files actually present under gfx/tattoo tells us which
+	// hand types each character/tattoo owns (and therefore its gender).
+	// Collect them from the normalized path index instead of converting
+	// every archive entry to QString again.
+	QStringList tattooPaths;
+	for (const auto &bucket : pathIndex_)
+	{
+		for (const IndexedPath &indexed : bucket.second)
+		{
+			if (indexed.fullPath.contains(QStringLiteral("gfx/tattoo/")))
+				tattooPaths << indexed.fullPath;
+		}
+	}
+
+	skinTables_.load(paintText, tattooText, itemText, tattooPaths);
+	skinTablesNeedRefresh_ = false;
+}
+
+void MainWindow::RefreshReskinCombos()
+{
+	if (reskinPaintCombo_ == nullptr || reskinHandsCombo_ == nullptr)
+		return;
+	const QSignalBlocker blockPaint(reskinPaintCombo_);
+	const QSignalBlocker blockHands(reskinHandsCombo_);
+
+	reskinPaintCombo_->clear();
+	reskinHandsCombo_->clear();
+	reskinPaintCombo_->addItem(tr("None (model textures)"), 0);
+	reskinHandsCombo_->addItem(tr("None (model textures)"), QString());
+
+	const QString modelFile = modelScreenshotBase_ + QStringLiteral(".mdl");
+	int paintIndex = 0;
+	for (const auto &paint : skinTables_.paintsFor(modelFile))
+	{
+		QString label = QStringLiteral("%1 %2").arg(paint.id).arg(paint.name).trimmed();
+		reskinPaintCombo_->addItem(label, paint.id);
+		if (paint.id == selectedPaintId_)
+			paintIndex = reskinPaintCombo_->count() - 1;
+	}
+	reskinPaintCombo_->setCurrentIndex(paintIndex);
+
+	int handsIndex = 0;
+	bool handsFound = selectedHandsResource_.isEmpty();
+	for (const auto &hands : skinTables_.hands())
+	{
+		QString label = QStringLiteral("%1 %2").arg(hands.id).arg(hands.resource).trimmed();
+		if (!hands.name.isEmpty())
+			label += QLatin1Char(' ') + hands.name;
+		if (hands.id > 0)
+			label += tr(" [tattoo]");
+
+		QStringList typeNames;
+		for (const auto &type : cso_skins::HandTypes())
+		{
+			if (hands.files.count(type.type) != 0)
+				typeNames << type.type;
+		}
+		QString tooltip = label;
+		if (!typeNames.isEmpty())
+		{
+			label += QStringLiteral(" (%1)").arg(typeNames.join(QStringLiteral(", ")));
+			tooltip += QStringLiteral("\nAvailable hand textures: %1").arg(typeNames.join(QStringLiteral(", ")));
+		}
+		reskinHandsCombo_->addItem(label, hands.resource);
+		reskinHandsCombo_->setItemData(reskinHandsCombo_->count() - 1, tooltip, Qt::ToolTipRole);
+		if (!handsFound && hands.resource.compare(selectedHandsResource_, Qt::CaseInsensitive) == 0)
+		{
+			handsIndex = reskinHandsCombo_->count() - 1;
+			handsFound = true;
+		}
+	}
+	// A resource typed by hand that is not in the reloaded table must not stay
+	// selected invisibly: fall back to "None" so the combo and state agree.
+	if (!handsFound)
+		selectedHandsResource_.clear();
+	reskinHandsCombo_->setCurrentIndex(handsIndex);
+	reskinHandsCombo_->setEditText(reskinHandsCombo_->itemText(handsIndex));
+}
+
+void MainWindow::UpdateReskinTooltip()
+{
+	const QString tip = reskinInfoText_.trimmed();
+	if (reskinBox_ != nullptr)
+		reskinBox_->setToolTip(tip);
+	if (reskinPaintCombo_ != nullptr)
+		reskinPaintCombo_->setToolTip(tip);
+	if (reskinHandsCombo_ != nullptr)
+		reskinHandsCombo_->setToolTip(tip);
+}
+
+void MainWindow::ApplyReskin()
+{
+	if (!currentModel_)
+		return;
+	// A neighbour scan run by something else (external model textures, .seq
+	// lookup) may have opened archives after the skin tables were last read.
+	// The hand list's gender files are derived from the path index, so refresh
+	// once before applying anything.
+	if (skinTablesNeedRefresh_ && searchNeighborTables_)
+	{
+		LoadSkinTables();
+		// Rebuilding the combo boxes from inside their own
+		// currentIndexChanged handler (or from a neighbour scan's
+		// processEvents()) deletes the popup that is still on the stack.
+		// Update them once the current event has returned.
+		QTimer::singleShot(0, this, [this]() { RefreshReskinCombos(); });
+	}
+	const int count = static_cast<int>(currentModel_->Textures().size());
+	if (static_cast<int>(originalTextures_.size()) != count)
+	{
+		originalTextures_ = currentModel_->Textures();
+		reskinModifiedTextures_.clear();
+		reskinUvApplied_ = false;
+	}
+
+	// Restore only the textures the previous selection replaced, so choosing
+	// "None" (or switching paints) starts again from the model's own textures.
+	// When nothing is selected and nothing was changed before, the renderer is
+	// left alone instead of rebuilding every GPU texture for nothing.
+	std::vector<int> touchedTextures = reskinModifiedTextures_;
+	for (const int i : reskinModifiedTextures_)
+	{
+		if (i >= 0 && i < count)
+			currentModel_->SetTexture(i, originalTextures_[static_cast<size_t>(i)]);
+	}
+	reskinModifiedTextures_.clear();
+	bool uvOverridesCleared = false;
+	if (reskinUvApplied_)
+	{
+		modelView_->ClearTextureUvOverrides();
+		uvOverridesCleared = true;
+		reskinUvApplied_ = false;
+	}
+	bool anyChange = !touchedTextures.empty() || uvOverridesCleared;
+	auto markChange = [&](int index)
+	{
+		if (std::find(reskinModifiedTextures_.begin(), reskinModifiedTextures_.end(), index) == reskinModifiedTextures_.end())
+			reskinModifiedTextures_.push_back(index);
+		if (std::find(touchedTextures.begin(), touchedTextures.end(), index) == touchedTextures.end())
+			touchedTextures.push_back(index);
+		anyChange = true;
+	};
+
+	QStringList lines;
+	QStringList warnings;
+
+	// With neighbour table search on, the table may come from a loaded
+	// archive (e.g. an auto-loaded NAR) while the images it names live in a
+	// neighbouring .pak. Open the neighbouring archives once, lazily, on the
+	// first missing image, then retry the lookup. They stay hidden from the
+	// tree, so "Open Archive" still shows only the selected file's contents.
+	bool neighborScanTried = false;
+	bool neighborScanCompleted = false;
+	auto triggerNeighborScan = [&]() -> bool
+	{
+		if (!searchNeighborTables_ || neighborArchivesScanned_ || neighborScanTried)
+			return false;
+		neighborScanTried = true;
+		if (!EnsureNeighborArchivesLoaded(true))
+			return false;
+		neighborScanCompleted = true;
+		return true;
+	};
+	auto findReskinAsset = [&](const QString &assetPath) -> FoundEntry
+	{
+		FoundEntry found = FindArchiveEntryByPath(assetPath);
+		if (!found.valid() && triggerNeighborScan())
+			found = FindArchiveEntryByPath(assetPath);
+		return found;
+	};
+
+	if (selectedPaintId_ != 0)
+	{
+		for (const auto &paint : skinTables_.paintsFor(modelScreenshotBase_ + QStringLiteral(".mdl")))
+		{
+			if (paint.id != selectedPaintId_)
+				continue;
+			for (const auto &texture : paint.textures)
+			{
+				const int index = texture.index;
+				if (index < 0 || index >= count)
+				{
+					warnings << tr("Paint texture %1 is not in this model.").arg(index);
+					continue;
+				}
+				const FoundEntry entry = findReskinAsset(texture.file);
+				if (!entry.valid())
+				{
+					warnings << tr("Paint image not found: %1").arg(texture.file);
+					continue;
+				}
+				QImage image;
+				try
+				{
+					image = DecodeImageData(entry.extract(), entry.extension());
+				}
+				catch (const std::exception &)
+				{
+				}
+				if (image.isNull())
+				{
+					warnings << tr("Could not decode paint image: %1").arg(texture.file);
+					continue;
+				}
+				currentModel_->SetTextureImage(index, image);
+				currentModel_->SetTexturePaintMaterial(index, texture.file.toStdString());
+				// hw.dll keeps the model texture's coordinate size when it
+				// binds a paint image. SetTextureImage replaced width/height
+				// with the image's, so restore the UV size separately (a paint
+				// image of a different size would otherwise rescale the UVs).
+				int uvW = 0, uvH = 0;
+				ModelUvSize(originalTextures_[static_cast<size_t>(index)], uvW, uvH);
+				if (uvW > 0 && uvH > 0)
+				{
+					modelView_->SetTextureUvOverride(index, uvW, uvH);
+					reskinUvApplied_ = true;
+				}
+				markChange(index);
+				lines << tr("%1 %2 <- %3").arg(index)
+					.arg(DecodeModelText(currentModel_->Textures()[static_cast<size_t>(index)].name))
+					.arg(entry.fileName());
+			}
+		}
+	}
+
+	if (!selectedHandsResource_.isEmpty())
+	{
+		const cso_skins::CharacterHands *hands = skinTables_.findHands(selectedHandsResource_);
+		if (hands == nullptr)
+		{
+			warnings << tr("Character \"%1\" is not in the hand table.").arg(selectedHandsResource_);
+		}
+		else
+		{
+			// Pick the hand model that fits the chosen textures. A buffclass
+			// often has only female files, while the view model is currently
+			// showing its male hands; instead of complaining, switch the
+			// model's "hands" bodypart to the matching submodel.
+			bool hasMale = false, hasFemale = false;
+			for (const auto &type : cso_skins::HandTypes())
+			{
+				if (hands->files.count(type.type) == 0)
+					continue;
+				if (type.gender == cso_skins::HandGender::Male)
+					hasMale = true;
+				else
+					hasFemale = true;
+			}
+			int desiredGender = -1;
+			if (handBodyPart_ >= 0 && !handSubGender_.empty())
+			{
+				if (hasMale && !hasFemale)
+					desiredGender = 0;
+				else if (hasFemale && !hasMale)
+					desiredGender = 1;
+				else
+				{
+					const auto it = handSubGender_.find(modelView_->CurrentSubModel(handBodyPart_));
+					if (it != handSubGender_.end())
+						desiredGender = it->second;
+				}
+			}
+			if (desiredGender >= 0 && handBodyPart_ >= 0 && handBodyCombo_ != nullptr)
+			{
+				int wantedSub = -1;
+				for (const auto &[sub, gender] : handSubGender_)
+				{
+					if (gender == desiredGender)
+					{
+						wantedSub = sub;
+						break;
+					}
+				}
+				if (wantedSub >= 0)
+				{
+					if (wantedSub != modelView_->CurrentSubModel(handBodyPart_))
+					{
+						modelView_->SetBodyPart(handBodyPart_);
+						modelView_->SetSubModel(handBodyPart_, wantedSub);
+						const QSignalBlocker blocker(handBodyCombo_);
+						handBodyCombo_->setCurrentIndex(wantedSub);
+						lines << tr("Hand model: %1").arg(desiredGender == 1 ? tr("female") : tr("male"));
+					}
+				}
+				else
+				{
+					// The model has no hand submodel of the chosen character's
+					// gender (e.g. only male hands). Keep the shown hand model
+					// so the loop below reports the missing file instead of
+					// silently skipping every hand texture.
+					const auto it = handSubGender_.find(modelView_->CurrentSubModel(handBodyPart_));
+					desiredGender = it != handSubGender_.end() ? it->second : -1;
+				}
+			}
+
+			for (int i = 0; i < count; ++i)
+			{
+				const auto &original = originalTextures_[static_cast<size_t>(i)];
+				const int matchedType = cso_skins::MatchHandType(QString::fromStdString(original.name));
+				if (matchedType < 0)
+					continue;
+				// Only the hand texture of the model actually being drawn.
+				if (desiredGender >= 0)
+				{
+					const int gender = cso_skins::HandTypes()[static_cast<size_t>(matchedType)].gender
+						== cso_skins::HandGender::Female ? 1 : 0;
+					if (gender != desiredGender)
+						continue;
+				}
+
+				const std::vector<int> candidates = cso_skins::HandCandidates(matchedType, *hands);
+				bool applied = false;
+				for (int attempt = 0; attempt < 2 && !applied; ++attempt)
+				{
+					bool anyEntrySeen = false;
+					for (const int typeIndex : candidates)
+					{
+						const auto &type = cso_skins::HandTypes()[static_cast<size_t>(typeIndex)];
+						const QString base = QStringLiteral("gfx/tattoo/%1_%2").arg(hands->resource, type.file);
+						QStringList files;
+						if (!hands->tattooAble)
+						{
+							const int dot = base.lastIndexOf(QLatin1Char('.'));
+							files << (base.left(dot) + QStringLiteral(".dds"));
+						}
+						files << base;
+
+						FoundEntry found;
+						QImage image;
+						for (const QString &file : files)
+						{
+							const FoundEntry entry = FindArchiveEntryByPath(file);
+							if (!entry.valid())
+								continue;
+							anyEntrySeen = true;
+							QImage decoded;
+							try
+							{
+								decoded = DecodeImageData(entry.extract(), entry.extension());
+							}
+							catch (const std::exception &)
+							{
+							}
+							if (decoded.isNull())
+								continue;
+							// A DDS whose size isn't the record's isn't the file
+							// the game would use for this hand type.
+							if (file.endsWith(QStringLiteral(".dds"), Qt::CaseInsensitive) &&
+								(decoded.width() != type.width || decoded.height() != type.height))
+								continue;
+							found = entry;
+							image = decoded;
+							break;
+						}
+						if (!found.valid())
+							continue;
+
+						QImage finalImage = image;
+						int baseW = 0, baseH = 0;
+						ModelUvSize(original, baseW, baseH);
+						if (hands->tattooAble)
+						{
+							// Tattoo files are only the forearm skin; paste them
+							// onto the bottom-left of the model's hand atlas, as
+							// hw.dll does, so the gloves in the atlas stay intact.
+							const bool recordSize = type.matchHeight == baseH && type.width > 0 && type.height > 0;
+							const int atlasW = recordSize ? type.width : baseW;
+							const int atlasH = recordSize ? type.height : baseH;
+							finalImage = cso_skins::PasteTattooOnSkin(
+								original.image, image, baseW, baseH, atlasW, atlasH);
+						}
+						currentModel_->SetTextureImage(i, finalImage);
+
+						// UV coordinates must stay those of the model's own hand
+						// texture (from its "#WWWHHH" name), never those of the
+						// replacement image. Male hand files are often 512x512
+						// even though the model's hand UVs are 256x256: using the
+						// image size here is what makes the gloves look skewed.
+						int uvW = baseW, uvH = baseH;
+						if (uvW <= 0 || uvH <= 0)
+							ModelUvSize(original, uvW, uvH);
+						const auto &matched = cso_skins::HandTypes()[static_cast<size_t>(matchedType)];
+						if (matched.matchHeight == uvH && matched.width > 0 && matched.height > 0)
+						{
+							uvW = matched.width;
+							uvH = matched.height;
+						}
+						modelView_->SetTextureUvOverride(i, uvW, uvH);
+						reskinUvApplied_ = true;
+						markChange(i);
+
+						lines << tr("%1 %2 <- %3 (%4)").arg(i)
+							.arg(DecodeModelText(original.name))
+							.arg(found.fileName())
+							.arg(type.type);
+						if (typeIndex != matchedType)
+							lines.last() += tr(" [same-gender fallback]");
+						applied = true;
+						break;
+					}
+					// A missing .dds fallback or sibling hand type is not a reason to
+					// scan neighbours; only scan once when nothing referenced by any
+					// candidate was found, then retry the candidates.
+					if (!applied && !anyEntrySeen && attempt == 0 && triggerNeighborScan())
+						continue;
+					break;
+				}
+				if (!applied)
+				{
+					const bool female = cso_skins::HandTypes()[static_cast<size_t>(matchedType)].gender
+						== cso_skins::HandGender::Female;
+					warnings << tr("No %1 hand file for \"%2\" (texture %3); original texture kept.")
+						.arg(female ? tr("female") : tr("male"))
+						.arg(hands->resource).arg(i);
+				}
+			}
+		}
+	}
+
+	if (neighborScanCompleted && skinTablesNeedRefresh_)
+	{
+		// The tables were read before the scan, so they could not know which
+		// hand files the neighbouring archives hold (female-only characters
+		// were tried as male and failed). Reload and redo the reskin once.
+		// LoadSkinTables clears the flag, so this cannot loop.
+		ApplyReskin();
+		return;
+	}
+
+	if (anyChange)
+		modelView_->ReloadTextures();
+
+	QString text;
+	if (lines.isEmpty() && warnings.isEmpty())
+		text = tr("No paint or hands selected (or none of the model's textures matched).");
+	else
+	{
+		text = lines.join(QLatin1Char('\n'));
+		if (!warnings.isEmpty())
+		{
+			if (!text.isEmpty())
+				text += QLatin1Char('\n');
+			text += warnings.join(QLatin1Char('\n'));
+		}
+	}
+	reskinInfoText_ = text;
+	UpdateReskinTooltip();
+	if (modelTextureCombo_ != nullptr)
+	{
+		const int previewIndex = modelTextureCombo_->currentIndex();
+		if (std::find(touchedTextures.begin(), touchedTextures.end(), previewIndex) != touchedTextures.end())
+			OnModelTextureChanged(previewIndex);
+	}
+}
+
+void MainWindow::OnReskinPaintChanged(int index)
+{
+	if (index < 0)
+		return;
+	selectedPaintId_ = index == 0 ? 0 : reskinPaintCombo_->itemData(index).toInt();
+	ApplyReskin();
+}
+
+void MainWindow::OnReskinHandsChanged(int index)
+{
+	if (index < 0)
+		return;
+	selectedHandsResource_ = reskinHandsCombo_->itemData(index).toString();
+	ApplyReskin();
+}
+
+void MainWindow::OnReskinReload()
+{
+	LoadSkinTables();
+	RefreshReskinCombos();
+	ApplyReskin();
+}
+
+void MainWindow::ModelUvSize(const cso_gui::StudioModel::Texture &tex, int &width, int &height)
+{
+	// CSO encodes the coordinate size in "#WWWHHH" texture names; the real
+	// image can be any size (and is often replaced by a paint or hand file).
+	width = tex.width;
+	height = tex.height;
+	if (tex.name.size() < 7 || tex.name[0] != '#')
+		return;
+	for (int i = 1; i <= 6; ++i)
+	{
+		if (!std::isdigit(static_cast<unsigned char>(tex.name[static_cast<size_t>(i)])))
+			return;
+	}
+	const int w = std::stoi(tex.name.substr(1, 3));
+	const int h = std::stoi(tex.name.substr(4, 3));
+	if (w > 0 && h > 0)
+	{
+		width = w;
+		height = h;
+	}
 }
 
 bool MainWindow::TextureLooksExternal(const cso_gui::StudioModel::Texture &tex)
@@ -3031,6 +3779,47 @@ MainWindow::FoundEntry MainWindow::FindArchiveEntryByPath(
 	return result;
 }
 
+void MainWindow::BuildPathIndex()
+{
+	pathIndex_.clear();
+	// Every entry is stored under its basename; the per-key vector keeps
+	// archive order, so the first matching entry is the same one the old
+	// linear search returned. Keeping all duplicates lets lookups with a
+	// directory prefix still find their path without a full scan.
+	auto addPak = [this](const cso_pak::PakArchive *archive)
+	{
+		for (const auto &entry : archive->Entries())
+		{
+			QString path = QString::fromStdU16String(entry.path);
+			path.replace(QLatin1Char('\\'), QLatin1Char('/'));
+			path = path.toLower();
+			const QString key = path.mid(path.lastIndexOf(QLatin1Char('/')) + 1);
+			FoundEntry found;
+			found.pak = archive;
+			found.pakEntry = &entry;
+			pathIndex_[key].push_back(IndexedPath{ path, found });
+		}
+	};
+	auto addNar = [this](const cso_pak::NarArchive *archive)
+	{
+		for (const auto &entry : archive->Entries())
+		{
+			QString path = QString::fromStdString(entry.path);
+			path.replace(QLatin1Char('\\'), QLatin1Char('/'));
+			path = path.toLower();
+			const QString key = path.mid(path.lastIndexOf(QLatin1Char('/')) + 1);
+			FoundEntry found;
+			found.nar = archive;
+			found.narEntry = &entry;
+			pathIndex_[key].push_back(IndexedPath{ path, found });
+		}
+	};
+	for (const auto &archive : archives_) addPak(archive.get());
+	for (const auto &archive : narArchives_) addNar(archive.get());
+	for (const auto &archive : neighborArchives_) addPak(archive.get());
+	for (const auto &archive : neighborNarArchives_) addNar(archive.get());
+}
+
 MainWindow::FoundEntry MainWindow::FindArchiveEntryByPathUncached(
 	const QString &internalPath) const
 {
@@ -3041,6 +3830,25 @@ MainWindow::FoundEntry MainWindow::FindArchiveEntryByPathUncached(
 	QString wanted = internalPath;
 	wanted.replace(QLatin1Char('\\'), QLatin1Char('/'));
 	wanted = wanted.toLower();
+
+	// O(1) file-name lookup via the index; the linear scan below only
+	// remains as a safety net for calls made before the index is built.
+	const QString key = wanted.mid(wanted.lastIndexOf(QLatin1Char('/')) + 1);
+	if (!pathIndex_.empty())
+	{
+		const QString suffix = QLatin1Char('/') + wanted;
+		const auto bucket = pathIndex_.find(key);
+		if (bucket != pathIndex_.end())
+		{
+			for (const IndexedPath &indexed : bucket->second)
+			{
+				const QString &path = indexed.fullPath;
+				if (path == wanted || path.endsWith(suffix))
+					return indexed.entry;
+			}
+		}
+		return none;
+	}
 
 	const auto matchesU16 = [&](const std::u16string &raw) -> bool
 	{
@@ -3116,6 +3924,76 @@ MainWindow::FoundEntry MainWindow::FindArchiveEntryByPathUncached(
 		}
 	}
 	return none;
+}
+
+MainWindow::FoundEntry MainWindow::FindGameTable(const QString &gamePath) const
+{
+	QString wanted = gamePath;
+	wanted.replace(QLatin1Char('\\'), QLatin1Char('/'));
+	wanted = wanted.toLower();
+
+	// CSO's archive search folders in the game's order (FileSystem_Nar as
+	// hw.dll sets it up): fixtrike, lstrike/locale_<locale>, the locale NAR
+	// (cstrike_<locale>), lstrike/common, fstrike, estrike, dstrike, cstrike,
+	// valve, resource. Packages are tried before NARs within one folder: the
+	// path index holds opened PAKs before NARs, and the strict '<' below keeps
+	// the first entry of the best rank. Locale folders are matched without
+	// hard-coding an install's locale (na, kr, na_en, ...).
+	const auto rankOf = [](const QString &path) -> int
+	{
+		QString p = path;
+		while (p.startsWith(QLatin1Char('/')))
+			p.remove(0, 1);
+		const auto inFolder = [&p](const QString &folder)
+		{
+			return p.startsWith(folder + QLatin1Char('/'));
+		};
+		if (inFolder(QStringLiteral("fixtrike")))
+			return 0;
+		if (p.startsWith(QStringLiteral("lstrike/locale_")))
+			return 1;
+		if (p.startsWith(QStringLiteral("cstrike_")))
+			return 2;
+		if (inFolder(QStringLiteral("lstrike/common")))
+			return 3;
+		if (inFolder(QStringLiteral("fstrike")))
+			return 4;
+		if (inFolder(QStringLiteral("estrike")))
+			return 5;
+		if (inFolder(QStringLiteral("dstrike")))
+			return 6;
+		if (inFolder(QStringLiteral("cstrike")))
+			return 7;
+		if (inFolder(QStringLiteral("valve")))
+			return 8;
+		if (inFolder(QStringLiteral("resource")))
+			return 9;
+		return 100;
+	};
+
+	// Only entries with the same basename can match; the index bucket keeps
+	// archive order, so strict '<' preserves the old first-found tie-break.
+	FoundEntry best;
+	int bestRank = 1000;
+	const QString key = wanted.mid(wanted.lastIndexOf(QLatin1Char('/')) + 1);
+	const QString suffix = QLatin1Char('/') + wanted;
+	const auto bucket = pathIndex_.find(key);
+	if (bucket != pathIndex_.end())
+	{
+		for (const IndexedPath &indexed : bucket->second)
+		{
+			const QString &path = indexed.fullPath;
+			if (path != wanted && !path.endsWith(suffix))
+				continue;
+			const int rank = rankOf(path);
+			if (rank < bestRank)
+			{
+				bestRank = rank;
+				best = indexed.entry;
+			}
+		}
+	}
+	return best;
 }
 
 MainWindow::FoundEntry MainWindow::FindTextureFile(
@@ -3245,7 +4123,35 @@ MainWindow::FoundEntry MainWindow::FindTextureFile(
 		}
 		return false;
 	};
-	for (const auto &archive : archives_)
+	for (const int pakIndex : pakOrder)
+	{
+		const auto *archive = archives_[static_cast<size_t>(pakIndex)].get();
+		for (const auto &entry : archive->Entries())
+		{
+			if (baseExtMatch(fold(pakFileName(entry.path))))
+			{
+				FoundEntry found;
+				found.pak = archive;
+				found.pakEntry = &entry;
+				return found;
+			}
+		}
+	}
+	for (const int narIndex : narOrder)
+	{
+		const auto *archive = narArchives_[static_cast<size_t>(narIndex)].get();
+		for (const auto &entry : archive->Entries())
+		{
+			if (baseExtMatch(fold(narFileName(entry.path))))
+			{
+				FoundEntry found;
+				found.nar = archive;
+				found.narEntry = &entry;
+				return found;
+			}
+		}
+	}
+	for (const auto &archive : neighborArchives_)
 	{
 		for (const auto &entry : archive->Entries())
 		{
@@ -3258,7 +4164,7 @@ MainWindow::FoundEntry MainWindow::FindTextureFile(
 			}
 		}
 	}
-	for (const auto &archive : narArchives_)
+	for (const auto &archive : neighborNarArchives_)
 	{
 		for (const auto &entry : archive->Entries())
 		{
@@ -3346,27 +4252,48 @@ std::shared_ptr<cso_gui::StudioModel> MainWindow::LoadTwinTextureModel(
 	return nullptr;
 }
 
-void MainWindow::EnsureNeighborArchivesLoaded()
+bool MainWindow::EnsureNeighborArchivesLoaded(bool retryIfCanceled)
 {
 	if (neighborArchivesScanned_)
-		return;
-	// Set up front: a scan the user cancelled is not restarted for every
-	// model they open afterwards.
-	neighborArchivesScanned_ = true;
+		return true;
+	if (neighborArchivesScanCanceled_ && !retryIfCanceled)
+		return false;
+	neighborArchivesScanCanceled_ = false;
+
+	// Resolve each directory once instead of canonicalising every candidate
+	// file: on Windows canonicalFilePath() opens every file, which cost over a
+	// second for the 600+ archives in a Packer folder.
+	std::map<QString, QString> canonicalDirCache;
+	const auto canonicalDirOf = [&canonicalDirCache](const QString &dir)
+	{
+		const auto it = canonicalDirCache.find(dir);
+		if (it != canonicalDirCache.end())
+			return it->second;
+		const QString canonical = QFileInfo(dir).canonicalFilePath();
+		const QString result = canonical.isEmpty() ? QDir::cleanPath(dir) : canonical;
+		canonicalDirCache.emplace(dir, result);
+		return result;
+	};
+	const auto archiveKey = [&canonicalDirOf](const QString &filePath)
+	{
+		const QFileInfo info(filePath);
+		return (canonicalDirOf(info.absolutePath()) + QLatin1Char('/') +
+			info.fileName()).toCaseFolded();
+	};
 
 	std::set<QString> knownPaths;
 	for (const auto &archive : archives_)
-		knownPaths.insert(QFileInfo(QString::fromStdU16String(
-			archive->SourcePath().generic_u16string())).canonicalFilePath());
+		knownPaths.insert(archiveKey(QString::fromStdU16String(
+			archive->SourcePath().generic_u16string())));
 	for (const auto &archive : neighborArchives_)
-		knownPaths.insert(QFileInfo(QString::fromStdU16String(
-			archive->SourcePath().generic_u16string())).canonicalFilePath());
+		knownPaths.insert(archiveKey(QString::fromStdU16String(
+			archive->SourcePath().generic_u16string())));
 	for (const auto &archive : narArchives_)
-		knownPaths.insert(QFileInfo(QString::fromStdString(
-			archive->SourcePath().generic_string())).canonicalFilePath());
+		knownPaths.insert(archiveKey(QString::fromStdString(
+			archive->SourcePath().generic_string())));
 	for (const auto &archive : neighborNarArchives_)
-		knownPaths.insert(QFileInfo(QString::fromStdString(
-			archive->SourcePath().generic_string())).canonicalFilePath());
+		knownPaths.insert(archiveKey(QString::fromStdString(
+			archive->SourcePath().generic_string())));
 
 	std::set<QString> sourceDirs;
 	for (const auto &archive : archives_)
@@ -3389,35 +4316,51 @@ void MainWindow::EnsureNeighborArchivesLoaded()
 	}
 
 	QStringList neighbourPaks;
+	std::set<QString> scannedDirs;
 	for (const QString &dir : sourceDirs)
 	{
-		const QStringList names = QDir(dir).entryList(
+		const QString canonicalDir = canonicalDirOf(dir);
+		if (!scannedDirs.insert(canonicalDir.toCaseFolded()).second)
+			continue;
+		const QDir scanDir(canonicalDir);
+		const QStringList names = scanDir.entryList(
 			QStringList() << QStringLiteral("*.pak") << QStringLiteral("*.nar"),
 			QDir::Files | QDir::Readable, QDir::Name | QDir::LocaleAware);
 		for (const QString &name : names)
 		{
-			const QString full = QDir(dir).absoluteFilePath(name);
-			if (knownPaths.insert(QFileInfo(full).canonicalFilePath()).second)
-				neighbourPaks << full;
+			const QString key = (canonicalDir + QLatin1Char('/') + name).toCaseFolded();
+			if (knownPaths.insert(key).second)
+				neighbourPaks << scanDir.absoluteFilePath(name);
 		}
 	}
 	if (neighbourPaks.isEmpty())
-		return;
+	{
+		neighborArchivesScanned_ = true;
+		return true;
+	}
 
 	QProgressDialog progress(
-		tr("Looking for external animations (.seq) in neighbouring archives..."),
+		tr("Opening neighbouring archives (data tables, .seq animations)..."),
 		tr("Cancel"), 0, neighbourPaks.size(), this);
 	progress.setWindowModality(Qt::WindowModal);
 	progress.setMinimumDuration(400);
 
+	bool canceled = false;
+	bool addedArchives = false;
 	for (int i = 0; i < neighbourPaks.size(); ++i)
 	{
-		progress.setValue(i);
-		progress.setLabelText(tr("Opening %1 (%2 of %3)...")
-			.arg(QFileInfo(neighbourPaks[i]).fileName()).arg(i + 1).arg(neighbourPaks.size()));
-		QApplication::processEvents();
-		if (progress.wasCanceled())
-			break;
+		if (i % 8 == 0 || i + 1 == neighbourPaks.size())
+		{
+			progress.setValue(i);
+			progress.setLabelText(tr("Opening %1 (%2 of %3)...")
+				.arg(QFileInfo(neighbourPaks[i]).fileName()).arg(i + 1).arg(neighbourPaks.size()));
+			QApplication::processEvents();
+			if (progress.wasCanceled())
+			{
+				canceled = true;
+				break;
+			}
+		}
 
 		const std::filesystem::path path(neighbourPaks[i].toStdU16String());
 		const bool isNar = QFileInfo(neighbourPaks[i]).suffix().compare(
@@ -3431,6 +4374,7 @@ void MainWindow::EnsureNeighborArchivesLoaded()
 			else
 				neighborArchives_.push_back(std::make_unique<cso_pak::PakArchive>(
 					cso_pak::PakArchive::Load(path)));
+			addedArchives = true;
 		}
 		catch (const std::exception &)
 		{
@@ -3441,6 +4385,16 @@ void MainWindow::EnsureNeighborArchivesLoaded()
 
 	// Earlier misses may be found in the newly opened archives.
 	findCache_.clear();
+	BuildPathIndex();
+	if (addedArchives)
+		skinTablesNeedRefresh_ = true;
+	if (canceled)
+	{
+		neighborArchivesScanCanceled_ = true;
+		return false;
+	}
+	neighborArchivesScanned_ = true;
+	return true;
 }
 
 std::map<int, MainWindow::FoundEntry> MainWindow::FindSequenceCompanions(const FoundEntry &modelRef)
@@ -3462,7 +4416,7 @@ std::map<int, MainWindow::FoundEntry> MainWindow::FindSequenceCompanions(const F
 		return found;
 
 	if (searchNeighborSeq_)
-		EnsureNeighborArchivesLoaded();
+		EnsureNeighborArchivesLoaded(false);
 
 	const auto hasSeqExtension = [](const auto &path) -> bool
 	{
@@ -3651,6 +4605,30 @@ void MainWindow::ResolveExternalTextures(const std::shared_ptr<cso_gui::StudioMo
 	const auto &textures = model->Textures();
 	externalTextureSources_.resize(textures.size());
 
+	const auto applyFound = [&](size_t i, const FoundEntry &found) -> bool
+	{
+		std::vector<uint8_t> data;
+		try
+		{
+			data = found.extract();
+		}
+		catch (const std::exception &)
+		{
+			return false;
+		}
+
+		const QImage image = DecodeImageData(data, found.extension());
+		if (image.isNull())
+			return false;
+
+		model->SetTextureImage(static_cast<int>(i), image);
+		// Record which archive the texture actually came from -- with duplicates
+		// across updates this is the only way to tell sources apart.
+		externalTextureSources_[i] = found.sourceName();
+		return true;
+	};
+
+	std::vector<size_t> missing;
 	for (size_t i = 0; i < textures.size(); ++i)
 	{
 		const auto &tex = textures[static_cast<size_t>(i)];
@@ -3659,26 +4637,26 @@ void MainWindow::ResolveExternalTextures(const std::shared_ptr<cso_gui::StudioMo
 
 		const FoundEntry found = FindTextureFile(tex.name);
 		if (!found.valid())
-			continue;
-
-		std::vector<uint8_t> data;
-		try
 		{
-			data = found.extract();
-		}
-		catch (const std::exception &)
-		{
+			missing.push_back(i);
 			continue;
 		}
+		applyFound(i, found);
+	}
 
-		const QImage image = DecodeImageData(data, found.extension());
-		if (image.isNull())
-			continue;
-
-		model->SetTextureImage(static_cast<int>(i), image);
-		// Record which archive the texture actually came from -- with duplicates
-		// across updates this is the only way to tell sources apart.
-		externalTextureSources_[i] = found.sourceName();
+	// A model's external texture may sit in a neighbouring archive while the
+	// model itself and the tables were found in the loaded archives (a single
+	// pak with auto-loaded NARs). Search the neighbouring archives once, on
+	// demand, and stay hidden from the tree.
+	if (!missing.empty() && searchNeighborTables_ && !neighborArchivesScanned_ &&
+		EnsureNeighborArchivesLoaded(true))
+	{
+		for (const size_t i : missing)
+		{
+			const FoundEntry found = FindTextureFile(textures[i].name);
+			if (found.valid())
+				applyFound(i, found);
+		}
 	}
 }
 
@@ -3856,6 +4834,9 @@ void MainWindow::RebuildModelControls()
 	modelFrameLabel_ = nullptr;
 	modelPlayButton_ = nullptr;
 	modelWireframeCheck_ = nullptr;
+	handBodyPart_ = -1;
+	handBodyCombo_ = nullptr;
+	handSubGender_.clear();
 
 	auto *vLayout = new QVBoxLayout(modelControlsContainer_);
 	vLayout->setAlignment(Qt::AlignTop);
@@ -3911,6 +4892,42 @@ void MainWindow::RebuildModelControls()
 		connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
 			[this, bp](int subModel) { modelView_->SetSubModel(bp, subModel); });
 		vLayout->addWidget(combo);
+
+		// View models keep male and female hands as two submodels of the
+		// "hands" bodypart. Record which is which, from the hand texture each
+		// submodel uses, so a selected texture can switch it automatically.
+		if (QString::fromStdString(bodyPart.name).contains(QStringLiteral("hand"), Qt::CaseInsensitive))
+		{
+			handBodyPart_ = bp;
+			handBodyCombo_ = combo;
+			const auto &skinRefs = currentModel_->SkinRefs();
+			const int families = currentModel_->SkinFamilyCount();
+			const int perFamily = families > 0 && !skinRefs.empty()
+				? static_cast<int>(skinRefs.size()) / families : 0;
+			for (int s = 0; s < subCount; ++s)
+			{
+				for (const auto &mesh : bodyPart.models[static_cast<size_t>(s)].meshes)
+				{
+					int raw = mesh.skinref;
+					if (perFamily > 0)
+					{
+						const int family = std::clamp(modelView_->CurrentSkinFamily(), 0, std::max(families - 1, 0));
+						const int index = perFamily * family + mesh.skinref;
+						if (index >= 0 && index < static_cast<int>(skinRefs.size()))
+							raw = skinRefs[static_cast<size_t>(index)];
+					}
+					if (raw < 0 || raw >= static_cast<int>(currentModel_->Textures().size()))
+						continue;
+					const int type = cso_skins::MatchHandType(QString::fromStdString(
+						currentModel_->Textures()[static_cast<size_t>(raw)].name));
+					if (type < 0)
+						continue;
+					handSubGender_[s] = cso_skins::HandTypes()[static_cast<size_t>(type)].gender
+						== cso_skins::HandGender::Female ? 1 : 0;
+					break;
+				}
+			}
+		}
 	}
 
 	const int skinCount = modelView_->SkinFamilyCount();

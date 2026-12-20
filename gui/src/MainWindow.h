@@ -4,10 +4,12 @@
 #include <map>
 
 #include <set>
+#include <unordered_map>
 
 #include <vector>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QGroupBox>
 #include <QDoubleSpinBox>
 #include <QElapsedTimer>
 #include <QLabel>
@@ -29,6 +31,7 @@
 #include "DdsImage.h"
 #include "BspMap.h"
 #include "BspViewWidget.h"
+#include "CsoSkinTables.h"
 #include "ModelViewWidget.h"
 #include "PakArchive.h"
 #include "NarArchive.h"
@@ -58,6 +61,7 @@ private slots:
 	void OnOpenPakFolder();
 	void OnShowAutoNarToggled(bool show);
 	void OnSearchNeighborSeqToggled(bool on);
+	void OnSearchNeighborTablesToggled(bool on);
 	void OnExtractAll();
 	void OnExtractSelected();
 	void OnExtractSelectedDecoded();
@@ -85,6 +89,9 @@ private slots:
 	void OnSaveModelScreenshot();
 	void OnSaveBspScreenshot();
 	void OnModelTextureChanged(int index);
+	void OnReskinPaintChanged(int index);
+	void OnReskinHandsChanged(int index);
+	void OnReskinReload();
 	void ExportModelTexture();
 	void OnModelForceAdditiveToggled(bool checked);
 	void LoadTexturesFromFolder();
@@ -177,6 +184,16 @@ private:
 	void ShowMedia(const std::vector<uint8_t> &data, const QString &displayName, const QString &fileExtension);
 	void StopMediaPlayback();
 	void ShowModel(const FoundEntry &ref, const std::vector<uint8_t> &data);
+	// Reads the game's weapon-paint / tattoo tables and Item.csv names from
+	// the loaded archives. Called once per archive set.
+	void LoadSkinTables();
+	// Replaces the current model's textures with the selected paint and hand
+	// textures, then rebuilds the GPU textures. The hand side only ever uses
+	// hand files of the same gender as the model's own hand texture.
+	void ApplyReskin();
+	// Refills the two reskin combos from the loaded tables, keeping the
+	// current selections. Also called once after an archive set is loaded.
+	void RefreshReskinCombos();
 	// CSO keeps part of a model's animations in companion files named
 	// "<model name><N>.seq" next to "<model name>.mdl" (see
 	// StudioModel::AppendExternalSequences). Finds them in the loaded
@@ -188,8 +205,10 @@ private:
 		const FoundEntry &modelRef);
 	// Opens (once per loaded archive set) every .pak/.nar that lies next to
 	// the loaded archives and is not loaded yet into neighborArchives_ /
-	// neighborNarArchives_. Only the entry tables are read.
-	void EnsureNeighborArchivesLoaded();
+	// neighborNarArchives_. Only the entry tables are read. Returns false if
+	// the user cancelled before the scan finished; such a scan is not retried
+	// implicitly for every model, but an explicit table reload may retry it.
+	bool EnsureNeighborArchivesLoaded(bool retryIfCanceled = false);
 	void ShowBsp(const FoundEntry &ref, const std::vector<uint8_t> &data);
 	// Resolves one .wad file to its textures (lowercase name -> image),
 	// searching loaded archives, texture folders, then neighbouring .pak
@@ -203,6 +222,9 @@ private:
 	// naming convention) against other entries in the currently open pak,
 	// and swaps in the decoded image via StudioModel::SetTextureImage.
 	static bool TextureLooksExternal(const cso_gui::StudioModel::Texture &tex);
+	// UV coordinate size of a model texture: hw.dll takes it from a leading
+	// "#WWWHHH" name, otherwise from the stored width/height.
+	static void ModelUvSize(const cso_gui::StudioModel::Texture &tex, int &width, int &height);
 	static QImage DecodeImageData(const std::vector<uint8_t> &data, const QString &extension);
 	static QImage DecodeImageFile(const QString &path);
 	static bool FileMatchesTextureName(const QString &path, const std::string &textureName);
@@ -223,6 +245,22 @@ private:
 	// entities.
 	FoundEntry FindArchiveEntryByPath(const QString &internalPath) const;
 	FoundEntry FindArchiveEntryByPathUncached(const QString &internalPath) const;
+	// File-name index for the lookups above: hundreds of archives otherwise
+	// mean a linear scan of every entry for every paint/hand image. Every
+	// entry is kept under its basename in archive order, so lookups still
+	// return the first archive-order match exactly like the old linear scan.
+	struct IndexedPath
+	{
+		QString fullPath;	// normalized, lowercase, '/' separators
+		FoundEntry entry;
+	};
+	void BuildPathIndex();
+	std::unordered_map<QString, std::vector<IndexedPath>> pathIndex_;
+	// Same lookup for the game's own tables, but across every archive of the
+	// install (neighbours included) and with the game's search-folder order as
+	// the priority: several archives carry a tattoo.cso / WeaponPaint_Texture.csv,
+	// and the first one found is often a much smaller outdated table.
+	FoundEntry FindGameTable(const QString &gamePath) const;
 	// Lookup results (misses included) keyed by lowercase path; must be
 	// cleared whenever any archive list changes.
 	mutable std::map<QString, FoundEntry> findCache_;
@@ -340,6 +378,33 @@ private:
 	// resolved from (empty = still embedded/unresolved). Rebuilt fresh by
 	// ResolveExternalTextures every time a new .mdl loads.
 	std::vector<QString> externalTextureSources_;
+
+	// Weapon paint / character hand reskinning (CSO tables from the archives).
+	cso_skins::SkinTables skinTables_;
+	int selectedPaintId_ = 0;                 // 0 = model's own textures
+	QString selectedHandsResource_;           // empty = model's own textures
+	// Untouched textures of the currently displayed model, saved before any
+	// paint/hand swap so "None" can restore flags/size as well as the image.
+	std::vector<cso_gui::StudioModel::Texture> originalTextures_;
+	// Texture indices changed by the previous ApplyReskin, and whether it
+	// installed UV-size overrides. Only those need restoring; when nothing
+	// was changed the renderer does not need to rebuild its GPU data.
+	std::vector<int> reskinModifiedTextures_;
+	bool reskinUvApplied_ = false;
+	QGroupBox *reskinBox_ = nullptr;
+	QComboBox *reskinPaintCombo_ = nullptr;
+	QComboBox *reskinHandsCombo_ = nullptr;
+	// Report about applied paints/hands. Shown as a hover tooltip on the
+	// reskin panel instead of a label that would push the other controls down.
+	QString reskinInfoText_;
+	void UpdateReskinTooltip();
+
+	// The "hands" bodypart of a view model: submodel index -> hand gender
+	// (0 = male, 1 = female), detected from the hand texture each uses.
+	int handBodyPart_ = -1;
+	QComboBox *handBodyCombo_ = nullptr;
+	std::map<int, int> handSubGender_;
+
 	QComboBox *modelSkinCombo_ = nullptr;
 	QComboBox *modelSequenceCombo_ = nullptr;
 	QComboBox *modelTextureCombo_ = nullptr;
@@ -399,10 +464,24 @@ private:
 	// loaded right now are searched. Off by default (scanning hundreds of
 	// archives delays opening a model). Persisted across restarts.
 	bool searchNeighborSeq_ = false;
-	// Set once the neighbour scan ran for the current archive set; reset by
-	// LoadPaks together with neighborArchives_.
+	// Whether the game's weapon-paint / tattoo tables and the images they
+	// reference may be looked for in neighbouring archives. Neighbours are
+	// opened hidden from the tree, once per archive set: when LoadSkinTables
+	// cannot see the tables, or lazily when a paint/hand/model texture the
+	// tables or model need is missing from the loaded archives (e.g. a single
+	// pak opened with only its NARs auto-loaded).
+	bool searchNeighborTables_ = true;
+	// Set once the neighbour scan ran completely for the current archive
+	// set; reset by LoadPaks together with neighborArchives_. A scan the user
+	// cancelled stays retryable only on an explicit action.
 	bool neighborArchivesScanned_ = false;
+	bool neighborArchivesScanCanceled_ = false;
+	// Set when a neighbour scan actually opened archives after the skin
+	// tables were last loaded: the hand-table gender lists are derived from
+	// the path index, so they must be recomputed before hands are applied.
+	bool skinTablesNeedRefresh_ = false;
 	QAction *searchNeighborSeqAction_ = nullptr;
+	QAction *searchNeighborTablesAction_ = nullptr;
 	// Summary of the external .seq animations merged into currentModel_
 	// (empty when there are none) and the model's file name without
 	// extension, which names them (<base><N>.seq).

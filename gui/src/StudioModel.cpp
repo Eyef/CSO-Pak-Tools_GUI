@@ -1,6 +1,7 @@
 #include "StudioModel.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +15,32 @@ namespace cso_gui
 {
 	namespace
 	{
+		// DecodeTextureName() of the reference engine: a "$" name is fullbright
+		// and its second character selects culling (bit 0: set = cull).
+		bool DecodeDollarTextureState(const char *name, bool &fullbright, bool &twoSided)
+		{
+			fullbright = false;
+			twoSided = false;
+			if (!name || name[0] != '$' || name[1] == '\0' || name[2] == '\0')
+				return false;
+			const auto b1 = static_cast<unsigned char>(name[1]);
+			fullbright = true;
+			twoSided = (b1 & 1) == 0;
+			return true;
+		}
+
+		bool DecodeDollarTextureStateAnywhere(const char *name, bool &fullbright, bool &twoSided)
+		{
+			fullbright = false;
+			twoSided = false;
+			if (!name)
+				return false;
+			const char *dollar = std::strchr(name, '$');
+			if (!dollar || std::strlen(dollar) <= 4)
+				return false;
+			return DecodeDollarTextureState(dollar, fullbright, twoSided);
+		}
+
 		constexpr int kStudioHeaderId = 0x54534449;  // "IDST" little-endian
 		constexpr int kStudioVersionDecrypted = 9;  // ICE model after decryption
 		constexpr int kStudioVersion10 = 10;
@@ -613,6 +640,8 @@ namespace cso_gui
 			const int off = h.textureIndex + i * static_cast<int>(stride);
 			Texture tex;
 			tex.name = ReadFixedString(Ptr(off), kMaxTextureName);
+			tex.envMapToken = EnvMapTokenFromTextureName(tex.name);
+			DecodeDollarTextureState(tex.name.c_str(), tex.fullbright, tex.twoSided);
 			tex.flags = Int(off + kMaxTextureName);
 			tex.width = Int(off + kMaxTextureName + 4);
 			tex.height = Int(off + kMaxTextureName + 8);
@@ -794,6 +823,59 @@ namespace cso_gui
 		tex.height = tex.image.height();
 	}
 
+	int StudioModel::EnvMapTokenFromTextureName(const std::string &name)
+	{
+		const char *pszName = name.c_str();
+		const char *token = nullptr;
+		if (pszName[0] == '@')
+			token = pszName;
+		else if (pszName[0] != '\0' && pszName[1] != '\0' && pszName[2] != '\0' && pszName[3] == '@')
+			token = pszName + 3;
+		if (!token || token[1] == '\0' || token[2] == '\0' || token[3] == '\0')
+			return -1;
+		if (token[1] == '0' && token[2] == '0' && token[3] == 'a')
+			return 0;
+		const int id = 10 * token[2] + token[3] - (10 * '0' + '0');
+		return (id < 0 || id > 99) ? -1 : id;
+	}
+
+	int StudioModel::EnvMapTokenFromAnywhere(const std::string &name)
+	{
+		const size_t at = name.find('@');
+		if (at == std::string::npos || name.size() - at <= 4)
+			return -1;
+		const char c2 = name[at + 2];
+		const char c3 = name[at + 3];
+		if (c2 < '0' || c2 > '9' || c3 < '0' || c3 > '9')
+			return -1;
+		return 10 * (c2 - '0') + (c3 - '0');
+	}
+
+	void StudioModel::SetTexturePaintMaterial(int index, const std::string &paintFileName)
+	{
+		if (index < 0 || index >= static_cast<int>(textures_.size()))
+			return;
+		Texture &tex = textures_[static_cast<size_t>(index)];
+		// The environment map belongs to the paint image: its "@NN" token,
+		// or none (the paint replaces the model texture's own env map).
+		tex.envMapToken = EnvMapTokenFromAnywhere(paintFileName);
+		// A "$" anywhere in the paint name replaces the model texture state;
+		// otherwise the model texture's own "$" state stays.
+		bool fullbright = false, twoSided = false;
+		if (DecodeDollarTextureStateAnywhere(paintFileName.c_str(), fullbright, twoSided))
+		{
+			tex.fullbright = fullbright;
+			tex.twoSided = twoSided;
+		}
+	}
+
+	void StudioModel::SetTexture(int index, const Texture &texture)
+	{
+		if (index < 0 || index >= static_cast<int>(textures_.size()))
+			return;
+		textures_[static_cast<size_t>(index)] = texture;
+	}
+
 	void StudioModel::ImportTexturesFrom(const StudioModel &other)
 	{
 		if (other.textures_.empty())
@@ -804,6 +886,8 @@ namespace cso_gui
 		{
 			Texture copy;
 			copy.name = tex.name;
+			copy.envMapToken = EnvMapTokenFromTextureName(copy.name);
+			DecodeDollarTextureState(copy.name.c_str(), copy.fullbright, copy.twoSided);
 			copy.flags = tex.flags;
 			copy.cutout = tex.cutout;
 			copy.width = tex.width;
@@ -1895,6 +1979,8 @@ namespace cso_gui
 			const int off = h.textureIndex + i * static_cast<int>(kStride);
 			Texture tex;
 			tex.name = ReadFixedString(Ptr(off), kMaxTextureName);
+			tex.envMapToken = EnvMapTokenFromTextureName(tex.name);
+			DecodeDollarTextureState(tex.name.c_str(), tex.fullbright, tex.twoSided);
 			tex.flags = Int(off + 64);
 			const int format = Int(off + 68);
 			tex.width = Int(off + 72);

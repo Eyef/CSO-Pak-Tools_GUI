@@ -145,6 +145,16 @@ namespace cso_gui
 			int height = 0;
 			QImage image;  // ARGB32
 			Cutout cutout = Cutout::None;
+
+			// CSO environment-map material state. A name carrying an "@NNN"
+			// token (at byte 3, as in "$20@003_...", or at byte 0, as in
+			// "@004_...") samples a cube map in the reference renderer.
+			int envMapToken = -1;
+
+			// "$" names are fullbright in the game, and the second character
+			// controls face culling ("$20@..." and "$0b..." are two-sided).
+			bool fullbright = false;
+			bool twoSided = false;
 		};
 
 		// Factors that turn Triangle::s/t of `mesh` into 0..1 texture
@@ -277,6 +287,24 @@ namespace cso_gui
 		// width/height to match. No-op for an out-of-range index or a null
 		// image.
 		void SetTextureImage(int index, const QImage &image);
+
+		// Restores a whole texture record (image, flags, cut-out and size).
+		// Used when a weapon paint or hand texture is removed: SetTextureImage
+		// only replaces the picture, so "None" needs the original flags and
+		// dimensions back as well.
+		void SetTexture(int index, const Texture &texture);
+
+		// Applies the material state a weapon paint file name carries (its
+		// "$" blend/cull state anywhere in the name and its "@NNN" env-map
+		// token), matching hw.dll/reference: the paint's env map replaces the
+		// model texture's (including with none), while its "$" state replaces
+		// the model texture's state only when the paint name has one.
+		void SetTexturePaintMaterial(int index, const std::string &paintFileName);
+
+		// Environment-map token from a model texture name (token at byte 0 or
+		// byte 3) or from anywhere in a paint file name; -1 when absent.
+		static int EnvMapTokenFromTextureName(const std::string &name);
+		static int EnvMapTokenFromAnywhere(const std::string &name);
 
 		// Imports the whole texture table (names, flags, pixels) from
 		// another model. For CSO's split world models: geometry-only files

@@ -7,9 +7,12 @@
 #include <QOpenGLTexture>
 #include <QOpenGLVertexArrayObject>
 #include <QOpenGLWidget>
+#include <QSize>
 
+#include <functional>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "StudioModel.h"
@@ -56,6 +59,17 @@ namespace cso_gui
 		// resolved texture (SetTextureImage), since BuildGpuMeshes only
 		// uploads to the GPU once per SetModel() call otherwise.
 		void ReloadTextures();
+
+		// Loads a game file (e.g. "gfx/env/cx3rt.tga") for environment-map cube
+		// faces. Supplied by the archive owner; without it env maps are skipped.
+		void SetEnvImageLoader(std::function<QImage(const QString &)> loader);
+
+		// Game-applied hand textures can carry a different coordinate size
+		// than the texture they replace (hw.dll's hand table: a texture whose
+		// height matches the record uses the record's width/height instead).
+		// Overrides are keyed by raw texture index and cleared on SetModel.
+		void SetTextureUvOverride(int index, int width, int height);
+		void ClearTextureUvOverrides();
 
 		// Bodyparts are bodygroups: the full model is composed of one submodel
 		// chosen from each bodypart, all rendered together.
@@ -150,6 +164,10 @@ namespace cso_gui
 			int texture = -1;
 			bool chrome = false;       // STUDIO_NF_CHROME: env-mapped UVs
 			bool additive = false;     // STUDIO_NF_ADDITIVE texture (glow/particle FX)
+			bool fullbright = false;   // "$" name: unlit, drawn at texture brightness
+			bool twoSided = false;     // "$" name with the cull bit clear
+			GLuint envCube = 0;        // "@NNN" environment-map cube texture
+			float envAddBright = 0.0f;
 			QOpenGLVertexArrayObject vao;
 			QOpenGLBuffer vbo;
 			GLsizei count = 0;
@@ -164,10 +182,15 @@ namespace cso_gui
 		void SetupMatrices(int width, int height);
 		void ComputeBounds(bool resetDistance);
 		void LeaveFirstPerson();
+		GLuint GetEnvCubeTexture(const std::string &cubeName);
 
 		std::shared_ptr<StudioModel> model_;
 
 		std::vector<std::unique_ptr<QOpenGLTexture>> textures_;
+		std::function<QImage(const QString &)> envImageLoader_;
+		std::map<std::string, GLuint> envCubeTextures_;  // cube name -> GL texture
+		// Per-texture UV coordinate size override, see SetTextureUvOverride.
+		std::vector<QSize> uvOverride_;
 		std::vector<std::unique_ptr<GpuMesh>> meshes_;
 		std::vector<int> meshSkin_;  // skin family selected per mesh
 		bool gpuBuilt_ = false;
@@ -178,6 +201,11 @@ namespace cso_gui
 		std::unique_ptr<QOpenGLShaderProgram> program_;
 		int mvpLoc_ = -1;
 		int normalMatrixLoc_ = -1;
+		int viewModelMatrixLoc_ = -1;
+		int envMatrixLoc_ = -1;
+		int useEnvLoc_ = -1;
+		int envCubeLoc_ = -1;
+		int envAddBrightLoc_ = -1;
 		int lightDirLoc_ = -1;
 		int fillLightDirLoc_ = -1;
 		int unlitLoc_ = -1;
