@@ -41,7 +41,7 @@ namespace cso_gui
 		void SetModel(std::shared_ptr<StudioModel> model, bool firstPerson);
 		// Draws the model horizontally mirrored on its Y axis (the engine's
 		// cl_righthand view-model flip), with backface culling off and the
-		// lighting normals of the unmirrored model, as hw.dll/cso-cpp-hlmv2
+		// lighting normals of the unmirrored model, as hw.dll
 		// do for mirrored view models. Cleared by SetModel().
 		void SetModelMirrored(bool mirrored);
 		bool ModelMirrored() const { return modelMirrored_; }
@@ -74,8 +74,8 @@ namespace cso_gui
 		void SetEnvImageLoader(std::function<QImage(const QString &)> loader);
 
 		// Model JSON "bindSpr": a sprite frame replaces a texture's image for
-		// matching model sequences and frames (see CStudioModelConfig
-		// GetBoundSpriteTextureId in cso-cpp-hlmv2). Blending/material state
+		// matching model sequences and frames.
+		// Blending/material state
 		// still comes from the model texture.
 		struct BoundSpriteSequence
 		{

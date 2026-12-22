@@ -259,8 +259,7 @@ void main()
 		if (matched == nullptr)
 			return -1;
 
-		// Mirrors CStudioModelConfig::GetBoundSpriteTextureId in
-		// cso-cpp-hlmv2 (and the engine's sprite tick): without endFrame
+		// Without endFrame
 		// the sprite's last frame index is used; non-looped synced frames
 		// clamp to endFrame; time-driven frames cycle [startFrame, endFrame).
 		const int numFrames = static_cast<int>(sprite.frames.size());

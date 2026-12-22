@@ -4711,7 +4711,6 @@ std::vector<cso_gui::ModelViewWidget::BoundSprite> MainWindow::LoadModelBoundSpr
 				const QJsonObject seqObject = seqValue.toObject();
 				cso_gui::ModelViewWidget::BoundSpriteSequence seq;
 				seq.index = seqObject.value(QStringLiteral("index")).toInt(-1);
-				// Same key spelling as cso-cpp-hlmv2's CStudioModelConfig:
 				// "isLoop"/"offsetFrame". The retail JSONs often write
 				// "isloop"/"offsetframe", which the reference leaves at their
 				// defaults, so mirror it for identical frames.
