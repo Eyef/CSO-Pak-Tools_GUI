@@ -105,12 +105,13 @@ that and shows it as a note in the properties panel instead of crashing.
 menu items just call them directly, same as the console tool's `pack`/`patch`
 commands.
 
-`Load` no longer keeps the whole file in memory: after parsing the header
-and entry table the buffer is released, and `ExtractEntry` /
-`UnpackToDirectory` / `PatchFromDirectory` read each entry's byte range
-straight from disk on demand. The public API is unchanged, but this is what
-lets the GUI keep hundreds of archives open at once without holding
-gigabytes of payload data in RAM.
+`Load` no longer reads the whole file just to index it: it reads the header
+and the encrypted entry table (growing the read window only when a table
+spans more than the initial 32 KB), and `ExtractEntry` / `UnpackToDirectory` /
+`PatchFromDirectory` read each entry's byte range straight from disk on
+demand. The public API is unchanged, but this is what lets the GUI index
+hundreds of archives in milliseconds to seconds even on a slow disk instead
+of streaming gigabytes of payload data that may never be opened.
 
 `NarArchive` / `NarBZip2` are the read side: Counter-Strike Online ships most
 models, sprites and textures in Nexon `.nar` archives (`Data/*.nar`) rather
@@ -426,9 +427,36 @@ whole step.
     applies) and lets you force either direction by hand per texture. It's
     per-model (cleared when you load a different .mdl, since texture
     indices aren't comparable across files).
+    Texture names also follow the reference renderer's `$` and `@`
+    conventions. A name starting with `$` is drawn fullbright (unlit by the
+    scene lights), and the low bit of its second character chooses culling:
+    clear makes the mesh two-sided (e.g. `$0a_`, `$0b_`, `$20@...`), set
+    lets back faces be culled. A name carrying an `@NNN` token (at the
+    start, as in `@004_...`, or at byte 3, as in `$20@003_...`) is
+    environment-mapped: the known IDs 0-8 select the retail cube names
+    `env0`, `office`, `cx2`, `cx3`, `wm`, `blue`, `trophy_`, `red`, `crom`
+    (six `gfx/env/<name>{rt,bk,lf,ft,up,dn}.tga` faces loaded from the
+    archives) and the reflection multiplies the shaded colour; missing
+    faces or an unmapped ID draw without the environment map.
+    `STUDIO_NF_CHROME` (flag 0x2) takes precedence over the `@` cube and
+    samples the texture with the view-space normal's XY as a sphere map.
+    Paint images chosen in the **Weapon paint / hands** panel follow the same
+    convention from their own filenames: an `@NN` token anywhere in the paint
+    filename supplies the environment map (otherwise the paint drops the model
+    texture's own one), and a `$` in the name replaces the fullbright/two-sided
+    state as well as the blend/depth state: the third/fourth characters pick
+    the blend mode (`a` = translucent alpha blend with the image's own alpha,
+    `b` = additive, `ba` = additive scaled by alpha) and bit 1 of the second
+    character controls depth writes (`0`/`1` = off, `2`/`3` = on). 
+	Translucent paints are drawn after opaque geometry without alpha-testing 
+	unmasked textures, so texels with low alpha (e.g. the alpha-27
+	`painttranslucent_$0a_...tga` M134 paint) blend softly instead of being
+	discarded.
     The **Camera** box offers *Orbit* and *First person* (view-model
     framing with an adjustable FOV, for weapon `v_` models). Right-click
-    a texture entry → **Export texture...** saves it as BMP/PNG/JPEG.
+    the texture preview → **Export texture...** saves it as BMP/PNG/JPEG.
+    A **Save screenshot (PNG)…** button saves the current view of the model
+    alone on a transparent background.
     Textureless world models (`w_xxx_big.mdl`) automatically take their
     textures from the twin `w_xxx_bigt.mdl` texture file.
     Part of a model's animations can live outside the `.mdl`, in companion
@@ -436,10 +464,12 @@ whole step.
     `buffclass21s1ct1.seq` ... `buffclass21s1ct13.seq`). They are found
     automatically and appended to the model's **Sequence** list in ascending
     N order (hover an entry to see its file). The model's own archive is
-    searched first, then every other loaded archive and, with **View >
-    Search neighbouring archives for external animations (.seq)** on (the
-    default), the `.pak`/`.nar` files lying next to the loaded ones, which
-    are opened once per session. A line under the sequence list reports
+    searched first, then every other loaded archive. **View > Search
+    neighbouring archives for external animations (.seq)** is off by
+    default; when enabled (persisted across restarts), the `.pak`/`.nar`
+    files lying next to the loaded ones are opened once for the current
+    archive set (hidden from the tree) and searched too. A line under the
+    sequence list reports
     which files were used and which numbers below the highest one were not
     found. A `.seq` file is `int32 numseq, int32 seqdescOffset`, the
     events/animation data from offset 8, and the `mstudioseqdesc_t` table
@@ -467,19 +497,61 @@ whole step.
     required to tile the index list.
     Some models only *name* a texture (CSO's own convention: a `#`-prefixed
     name, or a tiny placeholder image like 4×1) and ship the real pixels as
-    a separate loose file elsewhere in the same pak — the tool searches
+    a separate loose file elsewhere in the archives — the tool searches
     every loaded archive for a same-named file (the `#` marker is ignored
     while matching, and any common image extension matches, not just the
     exact one named — the model's own archive is tried first) and swaps it
-    in automatically before the
-    model is shown. When that search comes up empty, the panel lists
-    exactly which textures are still missing and a **Load textures from
+    in automatically before the model is shown. With **View > Search
+    neighbouring archives for game tables (weapon paints, hands)** on (the
+    default), a texture still missing from the loaded archives also opens
+    the neighbouring archives once (hidden from the tree) and retries the
+    lookup. When that search comes up empty, the panel lists exactly which
+    textures are still missing and a **Load textures from
     folder...** button lets you point at a folder (e.g. an extracted/loose
     texture dump) to resolve them by hand instead. The picked folder is
     remembered (across restarts too) and applied automatically to every
     subsequently opened model, so you don't re-pick it per weapon. As a
     last fallback, a `textures/` folder placed next to the exe is also
     searched automatically.
+    A **Weapon paint / hands** panel (shown for first-person `v_` models)
+    reads the game's `resource/WeaponPaint/WeaponPaint_Texture.csv` and
+    `gfx/tattoo/tattoo.cso` from the loaded archives (with `resource/Item.csv`
+    for the English item/class names; localized title files are not read),
+    and lets you pick a weapon paint and a character/tattoo whose hand
+    textures are drawn on the weapon's hands, as in game. The table is chosen
+    in the game's archive order (`fixtrike`, `lstrike/locale_<locale>`,
+    `cstrike_<locale>`, `lstrike/common`, `fstrike`, `estrike`, `dstrike`,
+    `cstrike`, `valve`, `resource`); on an equal rank loaded archives win
+    over hidden neighbours, and packages before NARs within each group, so
+    an outdated copy in a lower-priority archive does not shadow the full
+    table. The paint choice is kept when another model with that paint is
+    opened; **Reload tables** re-reads the game tables.
+    **View → Search neighbouring archives for game tables (weapon paints,
+    hands)** is on by default (persisted across restarts; applies to the
+    next archive set you open). With it on, missing tables (or only a short,
+    outdated `tattoo.cso`) or images that the tables and models name are
+    found by opening the `.pak`/`.nar` files next to the loaded ones once per
+    archive set (hidden from the tree, like auto-loaded NARs; about a second
+    for a full `Packer` folder), and the lookup is retried. The scan is lazy:
+    a single `.pak` with auto-loaded hidden `.nar`s finds the tables there
+    and opens other neighbours only when a referenced image is still
+    missing; after a scan the skin tables are reloaded so newly visible
+    characters know which hand files exist.
+    Opening the game's own `Data/Packer` archives together with a downloaded
+    model gives the panel all its data. With the option off only the
+    archives loaded right now are searched.
+    The hand model's gender comes from the model's own hand-texture names
+    (`cso_highq_hand*`/`hand` = male, `cso_girl_hand*` = female). When the
+    chosen character has files of only one gender (e.g. a female-only
+    buffclass) and the model has a matching `hand` bodypart submodel, that
+    submodel is selected automatically (`Hand model: female`/`male` in the
+    info text); with files of both genders the currently shown hand model
+    decides. Only hand files of the shown hand model's gender are applied,
+    never a cross-gender stretch; if the character has none for that gender
+    (or no files at all), the original hand texture is kept and a
+    `No ... hand file ...` warning is reported. Replacements use the hand
+    table's UV coordinate size, and forearm-only tattoos are pasted onto the
+    bottom-left of a 512×512 copy of the model's hand skin.
     A parse failure (unsupported version, corrupt file, etc.) falls back to
     the properties panel with the error instead of crashing.
   - `.spr` → decoded with `SpriteImage` and played back frame by frame

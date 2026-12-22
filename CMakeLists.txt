@@ -73,6 +73,8 @@ add_executable(cso-pak-gui WIN32
 	gui/src/BspMap.cpp
 	gui/src/BspViewWidget.h
 	gui/src/BspViewWidget.cpp
+	gui/src/CsoSkinTables.h
+	gui/src/CsoSkinTables.cpp
 	gui/src/ModelViewWidget.h
 	gui/src/ModelViewWidget.cpp
 	gui/src/SpriteImage.h
