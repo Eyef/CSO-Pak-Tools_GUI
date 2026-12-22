@@ -26,6 +26,10 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QImageReader>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonValue>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMenuBar>
@@ -3002,6 +3006,7 @@ void MainWindow::ShowModel(const FoundEntry &ref, const std::vector<uint8_t> &da
 	}
 
 	modelView_->SetModel(model, firstPerson);
+	modelView_->SetBoundSprites(LoadModelBoundSprites(ref, model->Textures().size()));
 	modelCameraCombo_->blockSignals(true);
 	modelCameraCombo_->setCurrentIndex(firstPerson ? 1 : 0);
 	modelCameraCombo_->blockSignals(false);
@@ -3527,6 +3532,7 @@ void MainWindow::ApplyReskin()
 
 	if (anyChange)
 		modelView_->ReloadTextures();
+	modelView_->SetReskinnedTextureIndices(reskinModifiedTextures_);
 
 	QString text;
 	if (lines.isEmpty() && warnings.isEmpty())
@@ -4594,6 +4600,136 @@ void MainWindow::LoadExternalSequences(const std::shared_ptr<cso_gui::StudioMode
 		? tr("%1  —  +%2 external animation(s) from %3 .seq file(s)")
 			.arg(entryStatus).arg(appliedSequences).arg(appliedGroups.size())
 		: entryStatus);
+}
+
+std::vector<cso_gui::ModelViewWidget::BoundSprite> MainWindow::LoadModelBoundSprites(
+	const FoundEntry &modelRef, size_t textureCount)
+{
+	std::vector<cso_gui::ModelViewWidget::BoundSprite> result;
+	if (!modelRef.valid() || textureCount == 0)
+		return result;
+
+	QString modelPath = modelRef.displayPath();
+	modelPath.replace(QLatin1Char('\\'), QLatin1Char('/'));
+	if (!modelPath.endsWith(QStringLiteral(".mdl"), Qt::CaseInsensitive))
+		return result;
+
+	// The game keeps a model's JSON next to it (<model>.json) or in the game's
+	// models/ folder (lstrike/common/models/<name>.json in tbl_00000.pak).
+	const QString siblingJson = modelPath.left(modelPath.size() - 4) + QStringLiteral(".json");
+	FoundEntry jsonEntry = FindArchiveEntryByPath(siblingJson);
+	if (!jsonEntry.valid())
+	{
+		jsonEntry = FindArchiveEntryByPath(QStringLiteral("models/%1.json")
+			.arg(QFileInfo(modelPath).completeBaseName()));
+	}
+	if (!jsonEntry.valid())
+		return result;
+
+	QByteArray jsonBytes;
+	try
+	{
+		const std::vector<uint8_t> raw = jsonEntry.extract();
+		jsonBytes = QByteArray(reinterpret_cast<const char *>(raw.data()),
+			static_cast<qsizetype>(raw.size()));
+	}
+	catch (const std::exception &)
+	{
+		return result;
+	}
+	if (jsonBytes.startsWith("\xEF\xBB\xBF"))
+		jsonBytes.remove(0, 3);
+
+	QJsonParseError parseError;
+	const QJsonDocument document = QJsonDocument::fromJson(jsonBytes, &parseError);
+	if (parseError.error != QJsonParseError::NoError || !document.isObject())
+		return result;
+
+	const QJsonValue bindValue = document.object().value(QStringLiteral("bindSpr"));
+	if (!bindValue.isArray())
+		return result;
+
+	for (const QJsonValue &itemValue : bindValue.toArray())
+	{
+		if (!itemValue.isObject())
+			continue;
+		const QJsonObject item = itemValue.toObject();
+
+		const int texIndex = item.value(QStringLiteral("texIndex")).toInt(-1);
+		if (texIndex < 0 || static_cast<size_t>(texIndex) >= textureCount)
+			continue;
+		if (!item.value(QStringLiteral("texIndex")).isDouble())
+			continue;
+
+		const QString sprName = item.value(QStringLiteral("sprName")).toString();
+		if (sprName.isEmpty())
+			continue;
+
+		cso_gui::ModelViewWidget::BoundSprite bound;
+		bound.texIndex = texIndex;
+		bound.sprFps = static_cast<float>(
+			item.value(QStringLiteral("sprFPS")).toDouble(30.0));
+
+		const QJsonValue seqArrayValue = item.value(QStringLiteral("sequence"));
+		if (seqArrayValue.isArray())
+		{
+			for (const QJsonValue &seqValue : seqArrayValue.toArray())
+			{
+				if (!seqValue.isObject())
+					continue;
+				const QJsonObject seqObject = seqValue.toObject();
+				cso_gui::ModelViewWidget::BoundSpriteSequence seq;
+				seq.index = seqObject.value(QStringLiteral("index")).toInt(-1);
+				// Same key spelling as cso-cpp-hlmv2's CStudioModelConfig:
+				// "isLoop"/"offsetFrame". The retail JSONs often write
+				// "isloop"/"offsetframe", which the reference leaves at their
+				// defaults, so mirror it for identical frames.
+				seq.isLoop = seqObject.value(QStringLiteral("isLoop")).toBool(false);
+				seq.isSyncFrame = seqObject.value(QStringLiteral("isSyncFrame")).toBool(false);
+				seq.offsetFrame = seqObject.value(QStringLiteral("offsetFrame")).toInt(0);
+				seq.startFrame = seqObject.value(QStringLiteral("startFrame")).toInt(0);
+				seq.endFrame = seqObject.value(QStringLiteral("endFrame")).toInt(0);
+				seq.frameRate = static_cast<float>(
+					seqObject.value(QStringLiteral("frameRate")).toDouble(1.0));
+				bound.sequences.push_back(seq);
+			}
+		}
+
+		QString sprPath = sprName;
+		sprPath.replace(QLatin1Char('\\'), QLatin1Char('/'));
+		FoundEntry sprEntry = FindGameTable(sprPath);
+		if (!sprEntry.valid())
+			sprEntry = FindArchiveEntryByPath(sprPath);
+		if (!sprEntry.valid() && searchNeighborTables_ && !neighborArchivesScanned_)
+		{
+			if (EnsureNeighborArchivesLoaded(true))
+			{
+				sprEntry = FindGameTable(sprPath);
+				if (!sprEntry.valid())
+					sprEntry = FindArchiveEntryByPath(sprPath);
+			}
+		}
+		if (!sprEntry.valid())
+			continue;
+
+		try
+		{
+			const auto sprite = cso_gui::LoadSpriteImage(sprEntry.extract());
+			if (!sprite)
+				continue;
+			bound.frames.reserve(sprite->frames.size());
+			for (const auto &frame : sprite->frames)
+				bound.frames.push_back(frame.image);
+		}
+		catch (const std::exception &)
+		{
+			continue;
+		}
+		if (bound.frames.empty())
+			continue;
+		result.push_back(std::move(bound));
+	}
+	return result;
 }
 
 void MainWindow::ResolveExternalTextures(const std::shared_ptr<cso_gui::StudioModel> &model)

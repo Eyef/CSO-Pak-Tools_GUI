@@ -123,6 +123,16 @@ namespace cso_gui
 			std::vector<SubModel> models;
 		};
 
+		// Blend mode selected by a "$" texture-name state in the reference
+		// engine (CStudioModelConfig::DecodeTextureName).
+		enum class TextureBlendMode
+		{
+			None,
+			Alpha,
+			Additive,
+			AdditiveAlpha,
+		};
+
 		struct Texture
 		{
 			// How the parser made texels transparent. CSO textures key their
@@ -155,6 +165,13 @@ namespace cso_gui
 			// controls face culling ("$20@..." and "$0b..." are two-sided).
 			bool fullbright = false;
 			bool twoSided = false;
+
+			// Weapon-paint material state. A "$" anywhere in the paint file
+			// name replaces the model texture's name state (hw.dll
+			// sub_1806FBE00); the default values mean "no paint name state".
+			bool paintHasNameState = false;
+			TextureBlendMode paintBlend = TextureBlendMode::None;
+			bool paintDepthWrite = true;
 		};
 
 		// Factors that turn Triangle::s/t of `mesh` into 0..1 texture

@@ -4,6 +4,7 @@
 #include <QMouseEvent>
 #include <QOpenGLFramebufferObject>
 #include <QOpenGLFramebufferObjectFormat>
+#include <QTimer>
 #include <QWheelEvent>
 #include <QVector2D>
 #include <QVector3D>
@@ -84,6 +85,9 @@ uniform float uChrome;
 // 2 = transparent-screenshot additive pass: premultiplied light, with alpha
 //     = its brightest channel (blended with GL_MAX on alpha).
 uniform float uAlphaMode;
+// 1 = classic 0.5 alpha cutoff (cut-outs, opaque, additive); 0 = keep soft
+// alpha so a "$...a" weapon paint can alpha-blend with its TGA alpha.
+uniform float uAlphaTest;
 out vec4 FragColor;
 void main()
 {
@@ -99,7 +103,7 @@ void main()
 	vec4 base = vec4(uColor.rgb, 1.0);
 	if (uUseTex > 0.5)
 		base = texture(uTexture, uChrome > 0.5 ? n.xy * 0.5 + 0.5 : vTexCoord);
-	if (base.a < 0.5)
+	if (uAlphaTest > 0.5 && base.a < 0.5)
 		discard;
 	// Additive/glow textures (STUDIO_NF_ADDITIVE, e.g. fire, eye glow,
 	// particle FX) represent self-illumination, not a lit surface -- draw
@@ -190,6 +194,10 @@ void main()
 		: QOpenGLWidget(parent)
 	{
 		setFocusPolicy(Qt::StrongFocus);
+		boundSpriteClock_.start();
+		boundSpriteTimer_ = new QTimer(this);
+		boundSpriteTimer_->setInterval(33);
+		connect(boundSpriteTimer_, &QTimer::timeout, this, &ModelViewWidget::OnBoundSpriteTick);
 	}
 
 	ModelViewWidget::~ModelViewWidget()
@@ -210,6 +218,180 @@ void main()
 	void ModelViewWidget::SetEnvImageLoader(std::function<QImage(const QString &)> loader)
 	{
 		envImageLoader_ = std::move(loader);
+	}
+
+	void ModelViewWidget::SetBoundSprites(std::vector<BoundSprite> sprites)
+	{
+		boundSprites_ = std::move(sprites);
+		boundSpriteTexturesDirty_ = true;
+		lastBoundSpriteFrames_.clear();
+		// Rebuild on the next paint so BuildGpuMeshes (which owns the GL
+		// context) uploads the sprite frames.
+		gpuBuilt_ = false;
+		UpdateBoundSpriteTimer();
+		update();
+	}
+
+	void ModelViewWidget::SetReskinnedTextureIndices(std::vector<int> indices)
+	{
+		reskinnedTextureIndices_.clear();
+		for (const int index : indices)
+			reskinnedTextureIndices_.insert(index);
+		UpdateBoundSpriteTimer();
+		update();
+	}
+
+	int ModelViewWidget::ResolveBoundSpriteFrame(const BoundSprite &sprite, int sequence,
+		float modelFrame, float currentTime) const
+	{
+		if (sprite.frames.empty())
+			return -1;
+
+		const BoundSpriteSequence *matched = nullptr;
+		for (const auto &seq : sprite.sequences)
+		{
+			if (seq.index == sequence)
+			{
+				matched = &seq;
+				break;
+			}
+		}
+		if (matched == nullptr)
+			return -1;
+
+		// Mirrors CStudioModelConfig::GetBoundSpriteTextureId in
+		// cso-cpp-hlmv2 (and the engine's sprite tick): without endFrame
+		// the sprite's last frame index is used; non-looped synced frames
+		// clamp to endFrame; time-driven frames cycle [startFrame, endFrame).
+		const int numFrames = static_cast<int>(sprite.frames.size());
+		const int startF = std::max(0, matched->startFrame);
+		const int endF = matched->endFrame > 0 ? matched->endFrame : numFrames - 1;
+
+		if (endF <= 0)
+			return startF < numFrames ? startF : 0;
+
+		float frame = 0.0f;
+		if (matched->isSyncFrame)
+		{
+			frame = std::max(0.0f, modelFrame - static_cast<float>(matched->offsetFrame))
+				+ static_cast<float>(startF);
+			if (matched->isLoop)
+			{
+				if (frame >= static_cast<float>(endF))
+					frame = static_cast<float>(static_cast<int>(frame) % endF + startF);
+			}
+			else
+			{
+				frame = std::min(frame, static_cast<float>(endF));
+			}
+		}
+		else
+		{
+			if (endF > startF)
+			{
+				const float progress = std::max(0.0f,
+					currentTime * sprite.sprFps * matched->frameRate);
+				frame = static_cast<float>(startF) +
+					std::fmod(progress, static_cast<float>(endF - startF));
+			}
+			else
+			{
+				frame = static_cast<float>(startF % endF + startF);
+			}
+		}
+
+		int index = static_cast<int>(frame);
+		if (index < 0 || index >= numFrames)
+			index = 0;
+		return index;
+	}
+
+	GLuint ModelViewWidget::CurrentBoundSpriteTexture(int texIndex) const
+	{
+		if (texIndex < 0 || reskinnedTextureIndices_.count(texIndex) != 0 ||
+			boundSpriteTextures_.size() != boundSprites_.size() ||
+			boundSpriteTexturesDirty_)
+			return 0;
+
+		const float currentTime = boundSpriteClock_.isValid()
+			? static_cast<float>(boundSpriteClock_.elapsed()) / 1000.0f : 0.0f;
+		for (size_t i = 0; i < boundSprites_.size(); ++i)
+		{
+			const BoundSprite &sprite = boundSprites_[i];
+			if (sprite.texIndex != texIndex || sprite.frames.empty())
+				continue;
+			const int frame = ResolveBoundSpriteFrame(sprite, sequenceIndex_,
+				sequenceIndex_ < 0 ? 0.0f : sequenceFrame_, currentTime);
+			if (frame < 0)
+				continue;
+			if (i < boundSpriteTextures_.size() &&
+				frame < static_cast<int>(boundSpriteTextures_[i].size()) &&
+				boundSpriteTextures_[i][static_cast<size_t>(frame)])
+				return boundSpriteTextures_[i][static_cast<size_t>(frame)]->textureId();
+			return 0;
+		}
+		return 0;
+	}
+
+	bool ModelViewWidget::HasTimeDrivenBoundSprite() const
+	{
+		if (!model_ || boundSprites_.empty())
+			return false;
+		for (const auto &sprite : boundSprites_)
+		{
+			if (sprite.frames.empty() || reskinnedTextureIndices_.count(sprite.texIndex) != 0)
+				continue;
+			for (const auto &seq : sprite.sequences)
+			{
+				if (seq.index == sequenceIndex_ && !seq.isSyncFrame)
+					return true;
+			}
+		}
+		return false;
+	}
+
+	void ModelViewWidget::UpdateBoundSpriteTimer()
+	{
+		if (!boundSpriteTimer_)
+			return;
+		lastBoundSpriteFrames_.clear();
+		if (HasTimeDrivenBoundSprite())
+		{
+			if (!boundSpriteTimer_->isActive())
+				boundSpriteTimer_->start();
+		}
+		else
+		{
+			boundSpriteTimer_->stop();
+		}
+	}
+
+	void ModelViewWidget::OnBoundSpriteTick()
+	{
+		if (!model_ || !HasTimeDrivenBoundSprite())
+		{
+			UpdateBoundSpriteTimer();
+			return;
+		}
+		const float currentTime = boundSpriteClock_.isValid()
+			? static_cast<float>(boundSpriteClock_.elapsed()) / 1000.0f : 0.0f;
+		std::vector<int> frames;
+		frames.reserve(boundSprites_.size());
+		for (const auto &sprite : boundSprites_)
+		{
+			if (reskinnedTextureIndices_.count(sprite.texIndex) != 0)
+			{
+				frames.push_back(-2);
+				continue;
+			}
+			frames.push_back(ResolveBoundSpriteFrame(sprite, sequenceIndex_,
+				sequenceIndex_ < 0 ? 0.0f : sequenceFrame_, currentTime));
+		}
+		if (frames != lastBoundSpriteFrames_)
+		{
+			lastBoundSpriteFrames_ = std::move(frames);
+			update();
+		}
 	}
 
 	GLuint ModelViewWidget::GetEnvCubeTexture(const std::string &cubeName)
@@ -278,6 +460,12 @@ void main()
 		gpuBuilt_ = false;
 		additiveOverrides_.clear();
 		uvOverride_.clear();
+		boundSprites_.clear();
+		boundSpriteTexturesDirty_ = true;
+		reskinnedTextureIndices_.clear();
+		lastBoundSpriteFrames_.clear();
+		if (boundSpriteTimer_)
+			boundSpriteTimer_->stop();
 		// Rest reference pose faces -Y (the default camera at yaw=0 on the +X
 		// side sees the character's right profile, +Y side is the back). Orbit
 		// to the -Y side so the rest pose opens front-facing, matching the
@@ -347,6 +535,20 @@ void main()
 			return;
 		if (cameraMode_ == mode)
 			return;
+		if (mode == CameraMode::Orbit && cameraMode_ == CameraMode::FirstPerson)
+		{
+			// Leaving first person for the orbit camera: re-frame the posed
+			// model. View models have their distance computed from the rest
+			// pose in SetModel; an idle pose with far-away effect meshes can
+			// leave that distance inside or far from the visible geometry.
+			cameraMode_ = mode;
+			yaw_ = -90.0f;
+			pitch_ = 20.0f;
+			ComputeBounds(true);
+			emit CameraModeChanged(static_cast<int>(cameraMode_));
+			update();
+			return;
+		}
 		cameraMode_ = mode;
 		emit CameraModeChanged(static_cast<int>(cameraMode_));
 		update();
@@ -479,6 +681,15 @@ void main()
 			return AdditiveSource::None;
 
 		const auto &tex = model_->Textures()[static_cast<size_t>(textureIndex)];
+		// A weapon paint whose file name has a "$" state replaces the whole
+		// model-texture name state (CStudioModelRenderer::ResolveMeshMaterialState).
+		if (tex.paintHasNameState)
+		{
+			if (tex.paintBlend == StudioModel::TextureBlendMode::Additive ||
+				tex.paintBlend == StudioModel::TextureBlendMode::AdditiveAlpha)
+				return AdditiveSource::PaintState;
+			return AdditiveSource::None;
+		}
 		if ((tex.flags & 0x20) != 0)
 			return AdditiveSource::Flag;
 
@@ -497,6 +708,17 @@ void main()
 		return AdditiveSource::None;
 	}
 
+	bool ModelViewWidget::IsTextureAlphaBlend(int textureIndex) const
+	{
+		if (additiveOverrides_.count(textureIndex) != 0)
+			return false;
+		if (!model_ || textureIndex < 0 ||
+			textureIndex >= static_cast<int>(model_->Textures().size()))
+			return false;
+		const auto &tex = model_->Textures()[static_cast<size_t>(textureIndex)];
+		return tex.paintHasNameState && tex.paintBlend == StudioModel::TextureBlendMode::Alpha;
+	}
+
 	void ModelViewWidget::SetTextureForceAdditive(int textureIndex, bool force)
 	{
 		additiveOverrides_[textureIndex] = force;
@@ -508,7 +730,10 @@ void main()
 		for (auto &gpu : meshes_)
 		{
 			if (gpu->texture == textureIndex)
+			{
 				gpu->additive = IsTextureAdditive(gpu->texture);
+				gpu->alphaBlend = !gpu->additive && IsTextureAlphaBlend(gpu->texture);
+			}
 		}
 
 		update();
@@ -585,6 +810,7 @@ void main()
 			return;
 		sequenceIndex_ = index;
 		sequenceFrame_ = 0.0f;
+		UpdateBoundSpriteTimer();
 		// Sequences' blended rest-frame faces +X, so look from the +X side;
 		// the raw rest reference pose faces -Y instead, so orbit back there.
 		yaw_ = (index < 0) ? -90.0f : 0.0f;
@@ -728,6 +954,7 @@ void main()
 		useTexLoc_ = program_->uniformLocation("uUseTex");
 		colorLoc_ = program_->uniformLocation("uColor");
 		alphaModeLoc_ = program_->uniformLocation("uAlphaMode");
+		alphaTestLoc_ = program_->uniformLocation("uAlphaTest");
 	}
 
 	void ModelViewWidget::BuildGpuMeshes()
@@ -753,6 +980,32 @@ void main()
 			glTex->setMagnificationFilter(QOpenGLTexture::Linear);
 			glTex->setWrapMode(QOpenGLTexture::ClampToEdge);
 			textures_.push_back(std::move(glTex));
+		}
+
+		// Build the sprite frames for model JSON bindSpr entries once (the
+		// textures do not depend on model textures or paint/hand overrides).
+		if (boundSpriteTexturesDirty_ ||
+			boundSpriteTextures_.size() != boundSprites_.size())
+		{
+			boundSpriteTextures_.clear();
+			boundSpriteTextures_.resize(boundSprites_.size());
+			for (size_t si = 0; si < boundSprites_.size(); ++si)
+			{
+				const auto &frames = boundSprites_[si].frames;
+				auto &dst = boundSpriteTextures_[si];
+				dst.resize(frames.size());
+				for (size_t fi = 0; fi < frames.size(); ++fi)
+				{
+					if (frames[fi].isNull())
+						continue;
+					auto glTex = std::make_unique<QOpenGLTexture>(frames[fi]);
+					glTex->setMinificationFilter(QOpenGLTexture::Linear);
+					glTex->setMagnificationFilter(QOpenGLTexture::Linear);
+					glTex->setWrapMode(QOpenGLTexture::ClampToEdge);
+					dst[fi] = std::move(glTex);
+				}
+			}
+			boundSpriteTexturesDirty_ = false;
 		}
 
 		// skin family -> texture index mapping.
@@ -814,6 +1067,7 @@ void main()
 				auto gpu = std::make_unique<GpuMesh>();
 				gpu->texture = texIndex;
 				gpu->additive = IsTextureAdditive(texIndex);
+				gpu->alphaBlend = !gpu->additive && IsTextureAlphaBlend(texIndex);
 				gpu->chrome = texIndex >= 0 &&
 					texIndex < static_cast<int>(model_->Textures().size()) &&
 					(model_->Textures()[static_cast<size_t>(texIndex)].flags & 0x02) != 0;
@@ -822,6 +1076,10 @@ void main()
 					const auto &matTex = model_->Textures()[static_cast<size_t>(texIndex)];
 					gpu->fullbright = matTex.fullbright;
 					gpu->twoSided = matTex.twoSided;
+					if (matTex.paintHasNameState)
+						gpu->depthWrite = matTex.paintDepthWrite;
+					if (gpu->alphaBlend)
+						gpu->alphaTest = (matTex.flags & 0x40) != 0;
 					if (!gpu->chrome && matTex.envMapToken >= 0)
 					{
 						float addBright = 0.0f;
@@ -1027,6 +1285,7 @@ void main()
 
 		program_->bind();
 		program_->setUniformValue(alphaModeLoc_, capture ? 1.0f : 0.0f);
+		program_->setUniformValue(alphaTestLoc_, 1.0f);
 		program_->setUniformValue(useTexLoc_, wireframe_ ? 0.0f : 1.0f);
 		program_->setUniformValue(colorLoc_, QVector4D(0.7f, 0.7f, 0.7f, 1.0f));
 		program_->setUniformValue(unlitLoc_, 0.0f);
@@ -1046,7 +1305,10 @@ void main()
 			glActiveTexture(GL_TEXTURE1);
 			glBindTexture(GL_TEXTURE_CUBE_MAP, useEnv ? gpu->envCube : 0);
 			glActiveTexture(GL_TEXTURE0);
-			if (gpu->texture >= 0 && gpu->texture < static_cast<int>(textures_.size()) && !wireframe_)
+			const GLuint boundTexture = CurrentBoundSpriteTexture(gpu->texture);
+			if (boundTexture != 0)
+				glBindTexture(GL_TEXTURE_2D, boundTexture);
+			else if (gpu->texture >= 0 && gpu->texture < static_cast<int>(textures_.size()) && !wireframe_)
 				textures_[static_cast<size_t>(gpu->texture)]->bind(0);
 			else if (!textures_.empty())
 				textures_[0]->bind(0);
@@ -1065,9 +1327,11 @@ void main()
 		};
 
 		// Opaque pass: everything except additive-flagged (glow/particle FX)
-		// meshes, drawn normally. In wireframe mode additive meshes are just
-		// included here too -- there's nothing to blend, it's all outlines.
+		// and alpha-blended weapon paint meshes, drawn normally. In wireframe
+		// mode all meshes are just included here -- there's nothing to blend,
+		// it's all outlines.
 		bool hasAdditive = false;
+		bool hasAlphaBlend = false;
 		for (const auto &gpu : meshes_)
 		{
 			if (!wireframe_ && gpu->additive)
@@ -1075,10 +1339,61 @@ void main()
 				hasAdditive = true;
 				continue;
 			}
+			if (!wireframe_ && gpu->alphaBlend)
+			{
+				hasAlphaBlend = true;
+				continue;
+			}
 
 			bindMeshTexture(gpu);
 			program_->setUniformValue(unlitLoc_, gpu->fullbright ? 1.0f : 0.0f);
 			drawGpuMesh(gpu);
+		}
+
+		// Translucent pass: weapon paints whose file name has a "$...a" state
+		// (e.g. painttranslucent_$0a_m134w_v.tga). The reference engine alpha-
+		// blends them with the image's own TGA alpha, unlit and two-sided,
+		// without alpha-testing unmasked textures and without writing depth.
+		if (hasAlphaBlend)
+		{
+			glEnable(GL_BLEND);
+			if (capture)
+			{
+				// Into a transparent buffer, keep premultiplied colour and
+				// true coverage alpha; GrabTransparentImage un-premultiplies.
+				glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
+					GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+				program_->setUniformValue(alphaModeLoc_, 0.0f);
+			}
+			else
+			{
+				// On screen the widget framebuffer stays opaque: blend the
+				// colour with the texture alpha but leave the destination
+				// alpha at the 1 paintGL cleared it to, so the coverage of
+				// the blended paint does not accumulate in the alpha channel
+				// (grabFramebuffer() would then return premultiplied colour).
+				glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
+					GL_ZERO, GL_ONE);
+			}
+
+			for (const auto &gpu : meshes_)
+			{
+				if (wireframe_ || !gpu->alphaBlend || gpu->additive)
+					continue;
+
+				glDepthMask(gpu->depthWrite ? GL_TRUE : GL_FALSE);
+				bindMeshTexture(gpu);
+				program_->setUniformValue(unlitLoc_, gpu->fullbright ? 1.0f : 0.0f);
+				program_->setUniformValue(alphaTestLoc_, gpu->alphaTest ? 1.0f : 0.0f);
+				drawGpuMesh(gpu);
+			}
+
+			program_->setUniformValue(alphaTestLoc_, 1.0f);
+			program_->setUniformValue(unlitLoc_, 0.0f);
+			program_->setUniformValue(alphaModeLoc_, capture ? 1.0f : 0.0f);
+			glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+			glDepthMask(GL_TRUE);
+			glDisable(GL_BLEND);
 		}
 
 		// Additive pass: STUDIO_NF_ADDITIVE textures (fire, glow, particle FX)

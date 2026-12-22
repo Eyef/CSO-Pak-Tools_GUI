@@ -265,6 +265,10 @@ private:
 	// cleared whenever any archive list changes.
 	mutable std::map<QString, FoundEntry> findCache_;
 	void ResolveExternalTextures(const std::shared_ptr<cso_gui::StudioModel> &model);
+	// Reads the model JSON next to the model (or models/<name>.json in the
+	// game folders) and loads its "bindSpr" sprites for ModelViewWidget.
+	std::vector<cso_gui::ModelViewWidget::BoundSprite> LoadModelBoundSprites(
+		const FoundEntry &modelRef, size_t textureCount);
 	// Applies textures from the remembered folder (if any) to textures that
 	// are still unresolved. Called automatically for every opened model so
 	// the folder doesn't have to be re-picked per model.

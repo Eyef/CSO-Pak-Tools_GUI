@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QElapsedTimer>
 #include <QOpenGLBuffer>
 #include <QImage>
 #include <QOpenGLFunctions>
@@ -12,12 +13,14 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "StudioModel.h"
 
 class QMouseEvent;
+class QTimer;
 class QWheelEvent;
 
 namespace cso_gui
@@ -64,6 +67,38 @@ namespace cso_gui
 		// faces. Supplied by the archive owner; without it env maps are skipped.
 		void SetEnvImageLoader(std::function<QImage(const QString &)> loader);
 
+		// Model JSON "bindSpr": a sprite frame replaces a texture's image for
+		// matching model sequences and frames (see CStudioModelConfig
+		// GetBoundSpriteTextureId in cso-cpp-hlmv2). Blending/material state
+		// still comes from the model texture.
+		struct BoundSpriteSequence
+		{
+			int index = -1;
+			bool isLoop = false;
+			bool isSyncFrame = false;
+			int offsetFrame = 0;
+			int startFrame = 0;
+			int endFrame = 0;
+			float frameRate = 1.0f;
+		};
+
+		struct BoundSprite
+		{
+			int texIndex = -1;
+			float sprFps = 30.0f;
+			std::vector<QImage> frames;
+			std::vector<BoundSpriteSequence> sequences;
+		};
+
+		// Replaces the bound-sprite list (cleared on SetModel). The widget
+		// owns a small timer that repaints while a time-driven sprite frame
+		// changes; sync frames follow the model sequence/frame instead.
+		void SetBoundSprites(std::vector<BoundSprite> sprites);
+
+		// Texture indices currently replaced by a weapon paint or character
+		// hand image: those ignore bindSpr, like hw.dll's StudioSetupSkin.
+		void SetReskinnedTextureIndices(std::vector<int> indices);
+
 		// Game-applied hand textures can carry a different coordinate size
 		// than the texture they replace (hw.dll's hand table: a texture whose
 		// height matches the record uses the record's width/height instead).
@@ -100,6 +135,7 @@ namespace cso_gui
 			None,           // Not additive.
 			Flag,           // STUDIO_NF_ADDITIVE is set in the file.
 			NamePrefix,     // Name starts with "$0a_"/"$0b_" (see AdditiveSourceFor).
+			PaintState,     // Weapon-paint file name has an additive "$" state.
 			ManualOverride, // User explicitly toggled it, either way.
 		};
 
@@ -111,6 +147,9 @@ namespace cso_gui
 		// applies, with manual override always taking precedence.
 		bool IsTextureAdditive(int textureIndex) const;
 		AdditiveSource AdditiveSourceFor(int textureIndex) const;
+		// Weapon-paint "$...a" state: alpha-blended translucent pass
+		// (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, soft alpha kept).
+		bool IsTextureAlphaBlend(int textureIndex) const;
 
 		// Sets an explicit per-texture override (either direction), taking
 		// precedence over the flag/name-based automatic detection above.
@@ -164,6 +203,9 @@ namespace cso_gui
 			int texture = -1;
 			bool chrome = false;       // STUDIO_NF_CHROME: env-mapped UVs
 			bool additive = false;     // STUDIO_NF_ADDITIVE texture (glow/particle FX)
+			bool alphaBlend = false;   // weapon paint "$...a": alpha-blended translucent pass
+			bool depthWrite = true;    // paint "$" state bit 1 (false for "$0a"/"$0b")
+			bool alphaTest = true;     // discard texels below 0.5 alpha (masked/opaque)
 			bool fullbright = false;   // "$" name: unlit, drawn at texture brightness
 			bool twoSided = false;     // "$" name with the cull bit clear
 			GLuint envCube = 0;        // "@NNN" environment-map cube texture
@@ -184,9 +226,24 @@ namespace cso_gui
 		void LeaveFirstPerson();
 		GLuint GetEnvCubeTexture(const std::string &cubeName);
 
+		// bindSpr support.
+		int ResolveBoundSpriteFrame(const BoundSprite &sprite, int sequence,
+			float modelFrame, float currentTime) const;
+		GLuint CurrentBoundSpriteTexture(int texIndex) const;
+		bool HasTimeDrivenBoundSprite() const;
+		void UpdateBoundSpriteTimer();
+		void OnBoundSpriteTick();
+
 		std::shared_ptr<StudioModel> model_;
 
 		std::vector<std::unique_ptr<QOpenGLTexture>> textures_;
+		std::vector<BoundSprite> boundSprites_;
+		std::vector<std::vector<std::unique_ptr<QOpenGLTexture>>> boundSpriteTextures_;
+		bool boundSpriteTexturesDirty_ = false;
+		std::set<int> reskinnedTextureIndices_;
+		QElapsedTimer boundSpriteClock_;
+		QTimer *boundSpriteTimer_ = nullptr;
+		std::vector<int> lastBoundSpriteFrames_;
 		std::function<QImage(const QString &)> envImageLoader_;
 		std::map<std::string, GLuint> envCubeTextures_;  // cube name -> GL texture
 		// Per-texture UV coordinate size override, see SetTextureUvOverride.
@@ -214,6 +271,7 @@ namespace cso_gui
 		int chromeLoc_ = -1;
 		int colorLoc_ = -1;
 		int alphaModeLoc_ = -1;
+		int alphaTestLoc_ = -1;
 
 		std::vector<int> bodyGroup_; // selected submodel per bodypart
 		int activeBodyPart_ = 0;      // bodypart whose group is being edited

@@ -16,29 +16,60 @@ namespace cso_gui
 	namespace
 	{
 		// DecodeTextureName() of the reference engine: a "$" name is fullbright
-		// and its second character selects culling (bit 0: set = cull).
-		bool DecodeDollarTextureState(const char *name, bool &fullbright, bool &twoSided)
+		// and its second character selects culling (bit 0: set = cull). The
+		// third/fourth characters select the blend mode and bit 1 of the second
+		// character enables depth writes.
+		bool DecodeDollarTextureState(const char *name, bool &fullbright, bool &twoSided,
+			StudioModel::TextureBlendMode *blendMode = nullptr, bool *depthWrite = nullptr)
 		{
 			fullbright = false;
 			twoSided = false;
+			if (blendMode)
+				*blendMode = StudioModel::TextureBlendMode::None;
+			if (depthWrite)
+				*depthWrite = true;
 			if (!name || name[0] != '$' || name[1] == '\0' || name[2] == '\0')
 				return false;
 			const auto b1 = static_cast<unsigned char>(name[1]);
 			fullbright = true;
 			twoSided = (b1 & 1) == 0;
+			if (depthWrite)
+				*depthWrite = (b1 & 2) != 0;
+			if (blendMode)
+			{
+				StudioModel::TextureBlendMode blend = StudioModel::TextureBlendMode::None;
+				const char c2 = static_cast<char>(
+					std::tolower(static_cast<unsigned char>(name[2])));
+				if (c2 == 'a')
+					blend = StudioModel::TextureBlendMode::Alpha;
+				else if (c2 == 'b')
+				{
+					const char c3 = static_cast<char>(
+						std::tolower(static_cast<unsigned char>(name[3])));
+					blend = c3 == 'a'
+						? StudioModel::TextureBlendMode::AdditiveAlpha
+						: StudioModel::TextureBlendMode::Additive;
+				}
+				*blendMode = blend;
+			}
 			return true;
 		}
 
-		bool DecodeDollarTextureStateAnywhere(const char *name, bool &fullbright, bool &twoSided)
+		bool DecodeDollarTextureStateAnywhere(const char *name, bool &fullbright, bool &twoSided,
+			StudioModel::TextureBlendMode *blendMode = nullptr, bool *depthWrite = nullptr)
 		{
 			fullbright = false;
 			twoSided = false;
+			if (blendMode)
+				*blendMode = StudioModel::TextureBlendMode::None;
+			if (depthWrite)
+				*depthWrite = true;
 			if (!name)
 				return false;
 			const char *dollar = std::strchr(name, '$');
 			if (!dollar || std::strlen(dollar) <= 4)
 				return false;
-			return DecodeDollarTextureState(dollar, fullbright, twoSided);
+			return DecodeDollarTextureState(dollar, fullbright, twoSided, blendMode, depthWrite);
 		}
 
 		constexpr int kStudioHeaderId = 0x54534449;  // "IDST" little-endian
@@ -861,11 +892,20 @@ namespace cso_gui
 		tex.envMapToken = EnvMapTokenFromAnywhere(paintFileName);
 		// A "$" anywhere in the paint name replaces the model texture state;
 		// otherwise the model texture's own "$" state stays.
+		tex.paintHasNameState = false;
+		tex.paintBlend = TextureBlendMode::None;
+		tex.paintDepthWrite = true;
 		bool fullbright = false, twoSided = false;
-		if (DecodeDollarTextureStateAnywhere(paintFileName.c_str(), fullbright, twoSided))
+		TextureBlendMode blendMode = TextureBlendMode::None;
+		bool depthWrite = true;
+		if (DecodeDollarTextureStateAnywhere(paintFileName.c_str(), fullbright, twoSided,
+			&blendMode, &depthWrite))
 		{
 			tex.fullbright = fullbright;
 			tex.twoSided = twoSided;
+			tex.paintHasNameState = true;
+			tex.paintBlend = blendMode;
+			tex.paintDepthWrite = depthWrite;
 		}
 	}
 
