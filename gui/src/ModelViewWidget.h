@@ -39,6 +39,12 @@ namespace cso_gui
 		// Set the model to display. Clears the view if model is null.
 		void SetModel(std::shared_ptr<StudioModel> model);
 		void SetModel(std::shared_ptr<StudioModel> model, bool firstPerson);
+		// Draws the model horizontally mirrored on its Y axis (the engine's
+		// cl_righthand view-model flip), with backface culling off and the
+		// lighting normals of the unmirrored model, as hw.dll/cso-cpp-hlmv2
+		// do for mirrored view models. Cleared by SetModel().
+		void SetModelMirrored(bool mirrored);
+		bool ModelMirrored() const { return modelMirrored_; }
 		void Clear();
 
 		enum class CameraMode
@@ -288,6 +294,7 @@ namespace cso_gui
 		float modelScale_ = 1.0f;
 		CameraMode cameraMode_ = CameraMode::Orbit;
 		bool firstPersonModel_ = false;
+		bool modelMirrored_ = false;
 		float firstPersonFov_ = 74.0f;
 		QPoint lastMouse_;
 		bool dragging_ = false;

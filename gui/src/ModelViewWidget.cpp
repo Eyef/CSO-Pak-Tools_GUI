@@ -450,6 +450,7 @@ void main()
 	{
 		model_ = std::move(model);
 		firstPersonModel_ = firstPerson;
+		modelMirrored_ = false;
 		cameraMode_ = firstPerson ? CameraMode::FirstPerson : CameraMode::Orbit;
 		bodyGroup_.clear();
 		activeBodyPart_ = 0;
@@ -526,6 +527,14 @@ void main()
 			}
 		}
 
+		update();
+	}
+
+	void ModelViewWidget::SetModelMirrored(bool mirrored)
+	{
+		if (modelMirrored_ == mirrored)
+			return;
+		modelMirrored_ = mirrored;
 		update();
 	}
 
@@ -1179,8 +1188,20 @@ void main()
 		// the camera instead, with default view direction +X and up +Z, so the
 		// model's front faces the viewer without mirroring.
 		model.scale(s);
+		// Hand-view mirror (see SetModelMirrored): the engine mirrors view
+		// models on Y when cl_righthand flips them.
+		if (modelMirrored_)
+			model.scale(1.0f, -1.0f, 1.0f);
 		if (firstPerson)
 			model.translate(0.0f, 0.0f, -1.0f);
+
+		// Lighting normals come from the unmirrored model: hw.dll negates the
+		// normal's Y only before lighting and mirrors the result, so a flipped
+		// model keeps the lighting it had when stored.
+		QMatrix4x4 modelNormals;
+		modelNormals.scale(s);
+		if (firstPerson)
+			modelNormals.translate(0.0f, 0.0f, -1.0f);
 
 		QMatrix4x4 flipZ;
 		flipZ.scale(1.0f, 1.0f, -1.0f);
@@ -1192,8 +1213,10 @@ void main()
 			const QMatrix4x4 mvp = projection * view * model;
 			bool invertible = false;
 			const QMatrix4x4 viewModel = view * model;
-			const QMatrix4x4 normalFinal = viewModel.inverted(&invertible).transposed();
-			const QMatrix4x4 envFinal = flipZ * viewModel.inverted(&invertible);
+			const QMatrix4x4 normalMatrix = view * modelNormals;
+			const QMatrix4x4 invNormal = normalMatrix.inverted(&invertible);
+			const QMatrix4x4 normalFinal = invNormal.transposed();
+			const QMatrix4x4 envFinal = flipZ * invNormal;
 			QMatrix4x4 lightRotation;
 			lightRotation.rotate(lightPitch_, 1.0f, 0.0f, 0.0f);
 			lightRotation.rotate(lightYaw_, 0.0f, 1.0f, 0.0f);
@@ -1230,9 +1253,11 @@ void main()
 
 		const QMatrix4x4 mvp = projection * view * model;
 		bool invertible = false;
-		const QMatrix4x4 normalMatrix = view * model;
-		const QMatrix4x4 normalFinal = normalMatrix.inverted(&invertible).transposed();
-		const QMatrix4x4 envFinal = flipZ * normalMatrix.inverted(&invertible);
+		const QMatrix4x4 viewModel = view * model;
+		const QMatrix4x4 normalMatrix = view * modelNormals;
+		const QMatrix4x4 invNormal = normalMatrix.inverted(&invertible);
+		const QMatrix4x4 normalFinal = invNormal.transposed();
+		const QMatrix4x4 envFinal = flipZ * invNormal;
 
 		// Both lights are defined directly in view/camera space (not
 		// transformed by the model or view matrices), so they stay fixed
@@ -1249,7 +1274,7 @@ void main()
 		program_->bind();
 		program_->setUniformValue(mvpLoc_, mvp);
 		program_->setUniformValue(normalMatrixLoc_, normalFinal);
-		program_->setUniformValue(viewModelMatrixLoc_, normalMatrix);
+		program_->setUniformValue(viewModelMatrixLoc_, viewModel);
 		program_->setUniformValue(envMatrixLoc_, envFinal);
 		program_->setUniformValue(lightDirLoc_, keyLight);
 		program_->setUniformValue(fillLightDirLoc_, fillLight);
@@ -1316,7 +1341,10 @@ void main()
 
 		const auto drawGpuMesh = [&](const std::unique_ptr<GpuMesh> &gpu)
 		{
-			const bool twoSided = gpu->twoSided && !wireframe_;
+			// A mirrored model is drawn without face culling, as the engine does
+			// for a flipped view model (some pak archive models mix reversed and
+			// normal triangle winding in one model).
+			const bool twoSided = (gpu->twoSided || modelMirrored_) && !wireframe_;
 			if (twoSided)
 				glDisable(GL_CULL_FACE);
 			gpu->vao.bind();
@@ -1607,7 +1635,9 @@ void main()
 			const float scale = distance_ * 0.0016f;
 			const QVector3D offset = -right * (delta.x() * scale) + camUp * (delta.y() * scale);
 			centerX_ += offset.x();
-			centerY_ += offset.y();
+			// The pivot is stored in model space; a mirrored model flips Y
+			// when mapped to world space, so undo that for the drag offset.
+			centerY_ += modelMirrored_ ? -offset.y() : offset.y();
 			centerZ_ += offset.z();
 			update();
 		}

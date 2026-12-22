@@ -2931,6 +2931,36 @@ void MainWindow::OnMediaPlaybackStateChanged(QMediaPlayer::PlaybackState state)
 	playPauseButton_->setIcon(style()->standardIcon(playing ? QStyle::SP_MediaPause : QStyle::SP_MediaPlay));
 }
 
+namespace
+{
+	// A couple of CSO view models are stored horizontally mirrored and with
+	// reversed triangle winding in some archives. The game mirrors every gun
+	// view model on Y for cl_righthand and draws it without backface culling,
+	// which turns them right side out; the viewer normally draws models as
+	// stored, so these need the same hand-view mirror. Keep the list to the
+	// exact files known to need it:
+	//  - v_zombibomb_santaskinheavy.mdl lives in estrike.nar (root estrike/)
+	//    and is stored reversed, with no normal copy in the archives;
+	//  - v_zombibomb_y19s4psycho.mdl is stored reversed in the pak archives
+	//    (root lstrike/), while the older fstrike.nar copy under the same
+	//    name (root fstrike/, smaller) is stored normally and must stay
+	//    unmirrored.
+	bool NeedsHandViewMirror(const QString &displayPath)
+	{
+		QString path = displayPath;
+		path.replace(QLatin1Char('\\'), QLatin1Char('/'));
+		path = path.toLower();
+		while (path.startsWith(QLatin1Char('/')))
+			path.remove(0, 1);
+		const QString fileName = path.mid(path.lastIndexOf(QLatin1Char('/')) + 1);
+		if (fileName == QStringLiteral("v_zombibomb_santaskinheavy.mdl"))
+			return true;
+		if (fileName == QStringLiteral("v_zombibomb_y19s4psycho.mdl"))
+			return path.startsWith(QStringLiteral("lstrike/"));
+		return false;
+	}
+}
+
 void MainWindow::ShowModel(const FoundEntry &ref, const std::vector<uint8_t> &data)
 {
 	auto model = std::make_shared<cso_gui::StudioModel>();
@@ -3006,6 +3036,7 @@ void MainWindow::ShowModel(const FoundEntry &ref, const std::vector<uint8_t> &da
 	}
 
 	modelView_->SetModel(model, firstPerson);
+	modelView_->SetModelMirrored(NeedsHandViewMirror(ref.displayPath()));
 	modelView_->SetBoundSprites(LoadModelBoundSprites(ref, model->Textures().size()));
 	modelCameraCombo_->blockSignals(true);
 	modelCameraCombo_->setCurrentIndex(firstPerson ? 1 : 0);
