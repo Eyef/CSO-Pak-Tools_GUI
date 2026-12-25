@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <future>
 #include <stdexcept>
+#include <thread>
 
 #include "ByteCursor.h"
 #include "DxtDecompress.h"
@@ -294,10 +296,33 @@ namespace
 			rawFrames.push_back(std::move(frame));
 		}
 
+		// Unpacking is most of the time a large sprite takes to open, and the
+		// frames are independent of each other: spread them over the cores.
+		std::vector<QImage> images(rawFrames.size());
+		size_t pixels = 0;
 		for (const RawFrame &raw : rawFrames)
+			pixels += static_cast<size_t>(raw.width) * static_cast<size_t>(raw.height);
+		const size_t workers = pixels < (1u << 18) ? 1 : std::max<size_t>(1, std::min<size_t>(
+			{ std::thread::hardware_concurrency(), rawFrames.size(), 8 }));
+		const auto decode = [&](size_t first)
 		{
+			for (size_t i = first; i < rawFrames.size(); i += workers)
+				images[i] = BuildCompressedFrame(rawFrames[i]);
+		};
+		{
+			std::vector<std::future<void>> jobs;  // they wait when destroyed
+			for (size_t worker = 1; worker < workers; ++worker)
+				jobs.push_back(std::async(std::launch::async, decode, worker));
+			decode(0);
+			for (auto &job : jobs)
+				job.get();  // passes a decoding error on
+		}
+
+		for (size_t i = 0; i < rawFrames.size(); ++i)
+		{
+			const RawFrame &raw = rawFrames[i];
 			SpriteImage::Frame f;
-			f.image = BuildCompressedFrame(raw);
+			f.image = std::move(images[i]);
 			f.interval = raw.interval;
 			f.originX = raw.originX;
 			f.originY = raw.originY;

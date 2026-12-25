@@ -1,6 +1,7 @@
 #pragma once
 #include <memory>
 
+#include <list>
 #include <map>
 
 #include <set>
@@ -32,6 +33,7 @@
 #include "BspMap.h"
 #include "BspViewWidget.h"
 #include "CsoSkinTables.h"
+#include "ModelEffects.h"
 #include "ModelViewWidget.h"
 #include "PakArchive.h"
 #include "NarArchive.h"
@@ -267,8 +269,22 @@ private:
 	void ResolveExternalTextures(const std::shared_ptr<cso_gui::StudioModel> &model);
 	// Reads the model JSON next to the model (or models/<name>.json in the
 	// game folders) and loads its "bindSpr" sprites for ModelViewWidget.
+	// `scrolls` receives the "uvScroll" entries of the same JSON.
 	std::vector<cso_gui::ModelViewWidget::BoundSprite> LoadModelBoundSprites(
-		const FoundEntry &modelRef, size_t textureCount);
+		const FoundEntry &modelRef, size_t textureCount,
+		std::vector<cso_gui::ModelViewWidget::TextureScroll> &scrolls);
+	// Finds a sprite or part model a model uses, by game path. `nextTo`, if
+	// valid, is the model itself: its archive and folder are tried first.
+	FoundEntry FindModelAsset(const QString &gamePath, const FoundEntry &nextTo);
+	// Second models a weapon is assembled from (v_linkattacksg_parts.mdl) and
+	// the sprites of the model's events and weapon effects. Fill
+	// missingEffectSprites_ / missingParts_.
+	std::vector<cso_gui::ModelViewWidget::Part> LoadModelParts(
+		const FoundEntry &modelRef, const QJsonObject &weaponData);
+	cso_gui::SpriteLoader MakeSpriteLoader();
+	// The decoded sprite of an archive entry, from the cache when a model shown
+	// earlier used it. Throws like FoundEntry::extract / LoadSpriteImage.
+	std::shared_ptr<const cso_gui::SpriteImage> LoadSpriteCached(const FoundEntry &entry);
 	// Applies textures from the remembered folder (if any) to textures that
 	// are still unresolved. Called automatically for every opened model so
 	// the folder doesn't have to be re-picked per model.
@@ -417,6 +433,33 @@ private:
 	QCheckBox *modelForceAdditiveCheck_ = nullptr;
 	QSlider *modelFrameSlider_ = nullptr;
 	QLabel *modelFrameLabel_ = nullptr;
+	// Parts of the current model, for the side panel.
+	struct ModelPartControl
+	{
+		QString name;
+		QStringList states;
+		int state = 0;           // == states.size(): hidden
+		std::shared_ptr<cso_gui::StudioModel> model;
+	};
+	std::vector<ModelPartControl> modelParts_;
+	QStringList missingParts_;
+	QStringList missingEffectSprites_;
+	// Decoded sprites of the models shown lately, newest first: weapons share
+	// many of them, and reading and unpacking one is most of the time it takes
+	// to open a model. Keyed by the archive entry, so LoadPaks empties it.
+	struct CachedSprite
+	{
+		const void *entry = nullptr;
+		std::shared_ptr<const cso_gui::SpriteImage> image;
+		qsizetype bytes = 0;
+	};
+	std::list<CachedSprite> spriteCache_;
+	std::unordered_map<const void *, std::list<CachedSprite>::iterator> spriteCacheIndex_;
+	qsizetype spriteCacheBytes_ = 0;
+	bool modelHasEffects_ = false;
+	// "Effect sprites" checkbox, persisted across restarts.
+	bool showModelEffects_ = true;
+	int modelAnimationLoops_ = 0;  // times playback has gone round
 	QPushButton *modelPlayButton_ = nullptr;
 	QCheckBox *modelWireframeCheck_ = nullptr;
 		QTimer *modelAnimTimer_ = nullptr;

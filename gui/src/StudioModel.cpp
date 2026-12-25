@@ -538,6 +538,8 @@ namespace cso_gui
 		textures_.clear();
 		sequences_.clear();
 		decodedSequences_.clear();
+		attachments_.clear();
+		worldBones_.clear();
 		inverseRest_.clear();
 		skinRefs_.clear();
 		skinFamilyCount_ = 0;
@@ -614,6 +616,7 @@ namespace cso_gui
 			ParseBodyParts(h);
 		}
 		ParseSequences(h);
+		ParseAttachments();
 
 		// base_ pointed into the caller's byte vector (often a temporary
 		// like found.extract()), so it dangles as soon as Load returns.
@@ -1289,6 +1292,58 @@ namespace cso_gui
 		}
 	}
 
+	namespace
+	{
+		constexpr size_t kEventStride = 76;       // frame, event, type, options[64]
+		constexpr int kMaxEventsPerSequence = 1024;
+
+		// Events at `offset` of `data`; an implausible table yields none.
+		std::vector<StudioModel::Event> ReadEvents(const uint8_t *data, size_t size,
+			std::int64_t offset, int count)
+		{
+			std::vector<StudioModel::Event> events;
+			if (data == nullptr || count <= 0 || count > kMaxEventsPerSequence || offset <= 0 ||
+				!InRange(static_cast<size_t>(offset), kEventStride * static_cast<size_t>(count), size))
+				return events;
+			events.reserve(static_cast<size_t>(count));
+			for (int i = 0; i < count; ++i)
+			{
+				const uint8_t *p = data + offset + i * kEventStride;
+				StudioModel::Event event;
+				int32_t value;
+				std::memcpy(&value, p, sizeof(value));
+				event.frame = value;
+				std::memcpy(&value, p + 4, sizeof(value));
+				event.event = value;
+				event.options = ReadFixedString(p + 12, 64);
+				events.push_back(std::move(event));
+			}
+			return events;
+		}
+	}
+
+	void StudioModel::ParseAttachments()
+	{
+		constexpr int kOffNumAttachments = 212;
+		constexpr int kOffAttachmentIndex = 216;
+		constexpr size_t kAttachmentStride = 88;  // name[32], type, bone, org, vectors[3]
+
+		attachments_.clear();
+		const int count = Int(kOffNumAttachments);
+		const int index = Int(kOffAttachmentIndex);
+		if (count <= 0 || count > 512 || index <= 0 ||
+			!InRange(static_cast<size_t>(index), kAttachmentStride * static_cast<size_t>(count), size_))
+			return;
+		for (int i = 0; i < count; ++i)
+		{
+			const int off = index + i * static_cast<int>(kAttachmentStride);
+			Attachment attachment;
+			attachment.bone = Int(off + 36);
+			attachment.origin = { Float(off + 40), Float(off + 44), Float(off + 48) };
+			attachments_.push_back(attachment);
+		}
+	}
+
 	void StudioModel::ParseSequences(const Header &h)
 	{
 		sequences_.clear();
@@ -1319,6 +1374,7 @@ namespace cso_gui
 			seq.motiontype = Int(off + 68);
 			seq.motionbone = Int(off + 72);
 			seq.flags = Int(off + 36);
+			seq.events = ReadEvents(base_, size_, Int(off + 52), Int(off + 48));
 			sequences_.push_back(std::move(seq));
 		}
 
@@ -1559,6 +1615,14 @@ namespace cso_gui
 		// layout: it is the closest guess and decodes at worst as before.
 		for (const size_t i : unresolvedStride)
 			parsed[i].animStride = static_cast<int>(fileStride);
+
+		for (size_t i = 0; i < parsed.size(); ++i)
+		{
+			const size_t off = static_cast<size_t>(tableOffset) + i * kSeqDescStride;
+			const std::int64_t events = static_cast<std::int64_t>(readInt(off + 52)) - bias;
+			if (events >= static_cast<std::int64_t>(kFileHeaderBytes))
+				parsed[i].events = ReadEvents(data, size, events, readInt(off + 48));
+		}
 
 		const size_t firstNew = sequences_.size();
 		decodedSequences_.resize(sequences_.size());
@@ -1971,6 +2035,12 @@ namespace cso_gui
 
 	namespace
 	{
+		bool SameBoneName(const std::string &a, const std::string &b)
+		{
+			return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
+				[](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
+		}
+
 		// Rigid inverse of a bone world matrix (rotation block orthonormal,
 		// row-vector convention: p' = p * R + t).
 		Matrix4 InvertRigid(const Matrix4 &a)
@@ -2376,11 +2446,9 @@ namespace cso_gui
 		return index >= 0 && index < 2 ? blending_[index] : 0.0f;
 	}
 
-	void StudioModel::ApplyFrame(int sequenceIndex, float frame)
+	std::vector<std::array<float, 16>> StudioModel::PoseBones(int sequenceIndex, float frame,
+		const StudioModel *mergeWith) const
 	{
-		if (bodyParts_.empty() || bones_.empty())
-			return;
-
 		// Gather the per-bone local matrices from the selected sequence pose.
 		std::vector<Matrix4> localBones;
 		const bool haveSequence = sequenceIndex >= 0 &&
@@ -2565,21 +2633,70 @@ namespace cso_gui
 		}
 
 		// Compose into world (model) space, matching the parser's rest bake.
-		std::vector<Matrix4> worldBones(bones_.size());
+		std::vector<std::array<float, 16>> world(bones_.size());
+		std::vector<bool> done(bones_.size(), false);
 		for (size_t i = 0; i < bones_.size(); ++i)
 		{
-			if (bones_[i].parent >= 0 &&
-				bones_[i].parent < static_cast<int>(bones_.size()))
-				worldBones[i] = Multiply(localBones[i],
-					worldBones[static_cast<size_t>(bones_[i].parent)]);
-			else
-				worldBones[i] = localBones[i];
+			// A view model part's bone that the main model also has copies it.
+			if (mergeWith != nullptr)
+			{
+				const size_t count = std::min(mergeWith->bones_.size(), mergeWith->worldBones_.size());
+				for (size_t j = 0; j < count; ++j)
+				{
+					if (!SameBoneName(bones_[i].name, mergeWith->bones_[j].name))
+						continue;
+					world[i] = mergeWith->worldBones_[j];
+					done[i] = true;
+					break;
+				}
+				if (done[i])
+					continue;
+			}
+			const int parent = bones_[i].parent;
+			const Matrix4 m = parent >= 0 && parent < static_cast<int>(bones_.size())
+				? Multiply(localBones[i], ToMatrix4(world[static_cast<size_t>(parent)]))
+				: localBones[i];
+			std::copy(std::begin(m.m), std::end(m.m), world[i].begin());
 		}
+		return world;
+	}
 
-		// Zero the motion bone's locked axes so the model stays rooted instead
-		// of translating along its travel direction (walk/run/jump/death). The
-		// local position was already zeroed above during pose construction.
-		(void)haveSequence;
+	bool StudioModel::CurrentAttachmentPosition(int attachment, Vec3 &out) const
+	{
+		if (attachment < 0 || attachment >= static_cast<int>(attachments_.size()))
+			return false;
+		const Attachment &a = attachments_[static_cast<size_t>(attachment)];
+		if (worldBones_.empty())
+			return AttachmentPosition(-1, 0.0f, attachment, out);
+		if (a.bone < 0 || a.bone >= static_cast<int>(worldBones_.size()))
+			return false;
+		out = TransformPoint(a.origin, ToMatrix4(worldBones_[static_cast<size_t>(a.bone)]));
+		return true;
+	}
+
+	bool StudioModel::AttachmentPosition(int sequenceIndex, float frame, int attachment, Vec3 &out) const
+	{
+		if (attachment < 0 || attachment >= static_cast<int>(attachments_.size()))
+			return false;
+		const Attachment &a = attachments_[static_cast<size_t>(attachment)];
+		if (a.bone < 0 || a.bone >= static_cast<int>(bones_.size()))
+			return false;
+		const auto world = PoseBones(sequenceIndex, frame, nullptr);
+		out = TransformPoint(a.origin, ToMatrix4(world[static_cast<size_t>(a.bone)]));
+		return true;
+	}
+
+	void StudioModel::ApplyFrame(int sequenceIndex, float frame, const StudioModel *mergeWith)
+	{
+		if (bones_.empty())
+			return;
+		worldBones_ = PoseBones(sequenceIndex, frame, mergeWith);
+		if (bodyParts_.empty())
+			return;
+		std::vector<Matrix4> worldBones;
+		worldBones.reserve(worldBones_.size());
+		for (const auto &m : worldBones_)
+			worldBones.push_back(ToMatrix4(m));
 
 		// Version 2026: bind-space vertices with up to four weighted bones.
 		// skin[i] takes a bind-space point into bone i's current pose.

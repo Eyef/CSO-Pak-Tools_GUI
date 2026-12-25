@@ -2,7 +2,9 @@
 
 #include <QElapsedTimer>
 #include <QOpenGLBuffer>
+#include <QVector2D>
 #include <QImage>
+#include <QMatrix4x4>
 #include <QOpenGLFunctions>
 #include <QOpenGLShaderProgram>
 #include <QOpenGLTexture>
@@ -17,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "ModelEffects.h"
 #include "StudioModel.h"
 
 class QMouseEvent;
@@ -101,6 +104,51 @@ namespace cso_gui
 		// changes; sync frames follow the model sequence/frame instead.
 		void SetBoundSprites(std::vector<BoundSprite> sprites);
 
+		// uvScroll support (the model's JSON): a texture that flows, speeds in
+		// texture sizes per second.
+		struct TextureScroll
+		{
+			int texIndex = -1;
+			QString texName;         // used when texIndex < 0
+			QVector2D speed;
+			std::map<int, QVector2D> sequences;  // other speeds by sequence
+			bool additive = false;
+		};
+
+		// Cleared on SetModel, like the bound sprites.
+		void SetTextureScrolls(std::vector<TextureScroll> scrolls);
+
+		// A second model drawn over the main one, following its bones
+		// (v_linkattacksg_parts.mdl). Call after SetModel, which removes all.
+		struct PartStateChoice
+		{
+			QString name;
+			int sequence = 0;        // -1 follows the main model
+			int skin = 0;            // -1 follows the main model
+			int body = 0;            // -1 follows the main model
+			float startFrame = 0.0f;
+			float frameRate = 1.0f;
+		};
+
+		struct Part
+		{
+			std::shared_ptr<StudioModel> model;
+			std::vector<BoundSprite> boundSprites;
+			std::vector<TextureScroll> scrolls;
+			ModelEffects effects;
+			std::vector<PartStateChoice> states;
+			int state = 0;           // -1 = hidden
+		};
+
+		void SetParts(std::vector<Part> parts);
+		void SetPartState(int part, int state);
+
+		// Sprites made by the model's events and weapon effects. Call after
+		// SetModel, which removes them.
+		void SetModelEffects(ModelEffects effects);
+		void SetEffectsVisible(bool visible);
+		bool EffectsVisible() const { return effectsVisible_; }
+
 		// Texture indices currently replaced by a weapon paint or character
 		// hand image: those ignore bindSpr, like hw.dll's StudioSetupSkin.
 		void SetReskinnedTextureIndices(std::vector<int> indices);
@@ -175,7 +223,11 @@ namespace cso_gui
 		void SetSequence(int index);
 		int CurrentSequence() const { return sequenceIndex_; }
 		int CurrentSequenceFrames() const;
-		void SetSequenceFrame(float frame); // fractional frame index (0-based)
+		// fractional frame index (0-based); loops = how many times playback has
+		// gone round, so that sprites can carry over the end of the sequence.
+		// playing: this is the next frame of running playback, so events since
+		// the previous one must be seen even if they last shorter than that.
+		void SetSequenceFrame(float frame, int loops = 0, bool playing = false);
 		float CurrentSequenceFrame() const { return sequenceFrame_; }
 		void ApplyPose();                    // re-skin + rebuild current pose
 
@@ -207,6 +259,7 @@ namespace cso_gui
 		{
 			std::vector<float> verts;  // x,y,z,nx,ny,nz,u,v
 			int texture = -1;
+			int part = -1;             // index into parts_, -1 = the main model
 			bool chrome = false;       // STUDIO_NF_CHROME: env-mapped UVs
 			bool additive = false;     // STUDIO_NF_ADDITIVE texture (glow/particle FX)
 			bool alphaBlend = false;   // weapon paint "$...a": alpha-blended translucent pass
@@ -216,6 +269,7 @@ namespace cso_gui
 			bool twoSided = false;     // "$" name with the cull bit clear
 			GLuint envCube = 0;        // "@NNN" environment-map cube texture
 			float envAddBright = 0.0f;
+			QVector2D scroll;          // texture flow per second, 0 = still
 			QOpenGLVertexArrayObject vao;
 			QOpenGLBuffer vbo;
 			GLsizei count = 0;
@@ -232,13 +286,84 @@ namespace cso_gui
 		void LeaveFirstPerson();
 		GLuint GetEnvCubeTexture(const std::string &cubeName);
 
+		// A sprite an attach effect keeps on an attachment.
+		struct AttachedSprite
+		{
+			std::shared_ptr<const EffectSprite> sprite;
+			int attachment = 0;
+			float scale = 1.0f;
+			float fps = 10.0f;
+			float life = -1.0f;
+			float born = 0.0f;      // effect time it was added
+			int flags = 0;
+			// >= 0: left over from an earlier animation and ending by itself;
+			// it ages by the clock, also while playback is stopped.
+			float bornOnClock = -1.0f;
+		};
+
+		// What attach effects leave on a model from one animation to the next.
+		struct AttachState
+		{
+			std::vector<AttachedSprite> sprites;
+			// The last "skip if last" sprite added (see AttachedSprites).
+			const EffectSprite *lastSkip = nullptr;
+		};
+
+		struct PartRuntime
+		{
+			Part part;
+			std::vector<std::unique_ptr<QOpenGLTexture>> textures;
+			std::vector<std::vector<std::unique_ptr<QOpenGLTexture>>> spriteTextures;
+			AttachState carried;
+			float startTime = 0.0f;  // effect time its current state began
+			// Current pose.
+			int sequence = -1;
+			float frame = 0.0f;
+			int loops = 0;
+		};
+
+		// One drawn sprite, in model space.
+		struct SpriteQuad
+		{
+			const EffectSprite *sprite = nullptr;
+			int frame = 0;
+			StudioModel::Vec3 origin;
+			float scale = 1.0f;
+			float roll = 0.0f;
+			float amount = 1.0f;
+			bool alphaBlend = false;
+			bool onTop = false;
+		};
+
 		// bindSpr support.
 		int ResolveBoundSpriteFrame(const BoundSprite &sprite, int sequence,
 			float modelFrame, float currentTime) const;
-		GLuint CurrentBoundSpriteTexture(int texIndex) const;
-		bool HasTimeDrivenBoundSprite() const;
+		GLuint CurrentBoundSpriteTexture(int part, int texIndex) const;
+		bool NeedsAnimationTimer() const;
+		bool HasScrollingTexture() const;
 		void UpdateBoundSpriteTimer();
 		void OnBoundSpriteTick();
+		std::vector<int> AnimatedSpriteFrames() const;
+
+		// Parts and event sprites.
+		float ClockSeconds() const;
+		float SequenceFps(const StudioModel &model, int sequence) const;
+		void PoseParts();
+		std::vector<AttachedSprite> AttachedSprites(const ModelEffects &effects,
+			const AttachState &carried, const StudioModel &model,
+			int sequence, float time, int loops,
+			const EffectSprite **lastSkip = nullptr) const;
+		float AttachedAge(const AttachedSprite &sprite, float time) const;
+		int AttachedFrame(const AttachedSprite &sprite, float time) const;
+		void CarryAttachedSprites(const ModelEffects &effects,
+			AttachState &carried, const StudioModel &model,
+			int sequence, float time, int loops) const;
+		void CollectSprites(const StudioModel &model, const ModelEffects &effects,
+			const AttachState &carried, int sequence, float frame,
+			float time, int loops, bool mainModel, std::vector<SpriteQuad> &quads) const;
+		std::vector<SpriteQuad> CollectAllSprites() const;
+		void DrawSprites(bool capture);
+		void BuildMeshes(const StudioModel &model, int part);
 
 		std::shared_ptr<StudioModel> model_;
 
@@ -247,6 +372,22 @@ namespace cso_gui
 		std::vector<std::vector<std::unique_ptr<QOpenGLTexture>>> boundSpriteTextures_;
 		bool boundSpriteTexturesDirty_ = false;
 		std::set<int> reskinnedTextureIndices_;
+		std::vector<PartRuntime> parts_;
+		std::vector<TextureScroll> textureScrolls_;
+		bool partTexturesDirty_ = false;
+		ModelEffects effects_;
+		AttachState carried_;
+		bool effectsVisible_ = true;
+		float effectTime_ = 0.0f;    // seconds since the sequence started
+		int loops_ = 0;
+		float effectStep_ = 0.0f;  // playback time the last frame advanced by
+		std::map<const EffectSprite::Frame *, std::unique_ptr<QOpenGLTexture>> effectTextures_;
+		bool effectTexturesDirty_ = false;
+		std::unique_ptr<QOpenGLShaderProgram> spriteProgram_;
+		QOpenGLVertexArrayObject spriteVao_;
+		QOpenGLBuffer spriteVbo_;
+		QMatrix4x4 mvp_;
+		QMatrix4x4 viewModel_;
 		QElapsedTimer boundSpriteClock_;
 		QTimer *boundSpriteTimer_ = nullptr;
 		std::vector<int> lastBoundSpriteFrames_;
@@ -278,6 +419,7 @@ namespace cso_gui
 		int colorLoc_ = -1;
 		int alphaModeLoc_ = -1;
 		int alphaTestLoc_ = -1;
+		int uvOffsetLoc_ = -1;
 
 		std::vector<int> bodyGroup_; // selected submodel per bodypart
 		int activeBodyPart_ = 0;      // bodypart whose group is being edited

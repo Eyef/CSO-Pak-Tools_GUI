@@ -223,6 +223,8 @@ MainWindow::MainWindow(QWidget *parent)
 
 	// Restore the remembered texture folder, if it still exists.
 	const QSettings settings;
+	showModelEffects_ = settings.value(QStringLiteral("modelEffects"), true).toBool();
+	modelView_->SetEffectsVisible(showModelEffects_);
 	const QString savedFolder = settings.value(QStringLiteral("textureFolder")).toString();
 	if (!savedFolder.isEmpty() && QDir(savedFolder).exists())
 		textureFolder_ = savedFolder;
@@ -858,9 +860,10 @@ void MainWindow::BuildMenusAndToolbar()
 		tr("Search neighbouring archives for game tables (weapon paints, hands)"));
 	searchNeighborTablesAction_->setCheckable(true);
 	searchNeighborTablesAction_->setToolTip(tr(
-		"Weapon paints and character hand textures are listed in tables that "
-		"often live in another .pak/.nar of the install. On (default): when the "
-		"loaded archives lack the tables or the images they reference, the "
+		"Weapon paints, character hand textures and model effect sprites "
+		"often live in another .pak/.nar of the install; the tables listing them "
+		"do too. On (default): when the loaded archives lack such a table, "
+		"image or sprite, the "
 		"neighbouring archives are opened once (hidden from the tree) to find "
 		"them (about a second for a full Packer folder). "
 		"Off: only the archives loaded right now are searched. "
@@ -1157,6 +1160,10 @@ void MainWindow::LoadPaks(const QStringList &paths, bool autoNar)
 	}
 	if (searchDock_ != nullptr)
 		searchDock_->hide();
+	// The cache is keyed by entries of the archives being replaced.
+	spriteCache_.clear();
+	spriteCacheIndex_.clear();
+	spriteCacheBytes_ = 0;
 	archives_ = std::move(loaded);
 	narArchives_ = std::move(loadedNar);
 	autoNarPaths_.clear();
@@ -2980,6 +2987,10 @@ void MainWindow::ShowModel(const FoundEntry &ref, const std::vector<uint8_t> &da
 		externalTextureSources_.clear();
 		externalSeqInfo_.clear();
 		externalSeqBase_.clear();
+		modelParts_.clear();
+		missingParts_.clear();
+		missingEffectSprites_.clear();
+		modelHasEffects_ = false;
 		modelView_->Clear();
 		ShowEntryProperties(ref, tr("Failed to parse this .mdl model: %1").arg(QString::fromUtf8(ex.what())));
 		return;
@@ -3000,6 +3011,19 @@ void MainWindow::ShowModel(const FoundEntry &ref, const std::vector<uint8_t> &da
 			model->ImportTexturesFrom(*twin);
 	}
 
+	// Some weapons are drawn from more than one model, and keep sprites on
+	// themselves: which ones is written in the game's code, see ModelEffects.
+	// The parts are loaded before the model's own textures are resolved, so
+	// that externalTextureSources_ ends up describing the main model.
+	const QString fileName = ref.fileName();
+	const bool firstPerson = fileName.startsWith(QStringLiteral("v_"), Qt::CaseInsensitive);
+	const QJsonObject weaponData = cso_gui::FindWeaponData(fileName);
+	missingParts_.clear();
+	missingEffectSprites_.clear();
+	std::vector<cso_gui::ModelViewWidget::Part> parts = LoadModelParts(ref, weaponData);
+	const bool partsHaveEffects = std::any_of(parts.begin(), parts.end(),
+		[](const cso_gui::ModelViewWidget::Part &part) { return !part.effects.Empty(); });
+
 	// Textures the model only *names* (its embedded copy is a small
 	// placeholder) are usually shipped as separate image files inside the
 	// same pak. Bind them before the 3D view builds its GPU textures, so the
@@ -3009,8 +3033,6 @@ void MainWindow::ShowModel(const FoundEntry &ref, const std::vector<uint8_t> &da
 	// folder (if any) so it doesn't have to be re-picked for every model.
 	ApplyRememberedTextureFolder(model);
 
-	const QString fileName = ref.fileName();
-	const bool firstPerson = fileName.startsWith(QStringLiteral("v_"), Qt::CaseInsensitive);
 	currentModel_ = model;
 	modelScreenshotBase_ = QFileInfo(fileName).completeBaseName();
 	// Save the model after external textures have been resolved but before
@@ -3037,7 +3059,15 @@ void MainWindow::ShowModel(const FoundEntry &ref, const std::vector<uint8_t> &da
 
 	modelView_->SetModel(model, firstPerson);
 	modelView_->SetModelMirrored(NeedsHandViewMirror(ref.displayPath()));
-	modelView_->SetBoundSprites(LoadModelBoundSprites(ref, model->Textures().size()));
+	std::vector<cso_gui::ModelViewWidget::TextureScroll> scrolls;
+	modelView_->SetBoundSprites(LoadModelBoundSprites(ref, model->Textures().size(), scrolls));
+	modelView_->SetTextureScrolls(std::move(scrolls));
+	modelView_->SetParts(std::move(parts));
+	cso_gui::ModelEffects effects = cso_gui::BuildModelEffects(
+		*model, weaponData, firstPerson, MakeSpriteLoader());
+	modelHasEffects_ = !effects.Empty() || partsHaveEffects;
+	modelView_->SetModelEffects(std::move(effects));
+	missingEffectSprites_.removeDuplicates();
 	modelCameraCombo_->blockSignals(true);
 	modelCameraCombo_->setCurrentIndex(firstPerson ? 1 : 0);
 	modelCameraCombo_->blockSignals(false);
@@ -4634,7 +4664,8 @@ void MainWindow::LoadExternalSequences(const std::shared_ptr<cso_gui::StudioMode
 }
 
 std::vector<cso_gui::ModelViewWidget::BoundSprite> MainWindow::LoadModelBoundSprites(
-	const FoundEntry &modelRef, size_t textureCount)
+	const FoundEntry &modelRef, size_t textureCount,
+	std::vector<cso_gui::ModelViewWidget::TextureScroll> &scrolls)
 {
 	std::vector<cso_gui::ModelViewWidget::BoundSprite> result;
 	if (!modelRef.valid() || textureCount == 0)
@@ -4675,6 +4706,32 @@ std::vector<cso_gui::ModelViewWidget::BoundSprite> MainWindow::LoadModelBoundSpr
 	const QJsonDocument document = QJsonDocument::fromJson(jsonBytes, &parseError);
 	if (parseError.error != QJsonParseError::NoError || !document.isObject())
 		return result;
+
+	for (const QJsonValue &value : document.object().value(QStringLiteral("uvScroll")).toArray())
+	{
+		const QJsonObject item = value.toObject();
+		// Both spellings of the speed keys occur.
+		const auto speed = [](const QJsonObject &from, const QVector2D &fallback)
+		{
+			return QVector2D(
+				static_cast<float>(from.value(QStringLiteral("uSpeed")).toDouble(
+					from.value(QStringLiteral("scrollU")).toDouble(fallback.x()))),
+				static_cast<float>(from.value(QStringLiteral("vSpeed")).toDouble(
+					from.value(QStringLiteral("scrollV")).toDouble(fallback.y()))));
+		};
+		cso_gui::ModelViewWidget::TextureScroll scroll;
+		scroll.texIndex = item.value(QStringLiteral("texIndex")).toInt(-1);
+		scroll.texName = item.value(QStringLiteral("texName")).toString();
+		scroll.speed = speed(item, QVector2D());
+		scroll.additive = item.value(QStringLiteral("additive")).toBool();
+		for (const QJsonValue &sequence : item.value(QStringLiteral("sequence")).toArray())
+		{
+			const QJsonObject other = sequence.toObject();
+			scroll.sequences.emplace(other.value(QStringLiteral("index")).toInt(-1),
+				speed(other, scroll.speed));
+		}
+		scrolls.push_back(std::move(scroll));
+	}
 
 	const QJsonValue bindValue = document.object().value(QStringLiteral("bindSpr"));
 	if (!bindValue.isArray())
@@ -4744,7 +4801,7 @@ std::vector<cso_gui::ModelViewWidget::BoundSprite> MainWindow::LoadModelBoundSpr
 
 		try
 		{
-			const auto sprite = cso_gui::LoadSpriteImage(sprEntry.extract());
+			const auto sprite = LoadSpriteCached(sprEntry);
 			if (!sprite)
 				continue;
 			bound.frames.reserve(sprite->frames.size());
@@ -4758,6 +4815,190 @@ std::vector<cso_gui::ModelViewWidget::BoundSprite> MainWindow::LoadModelBoundSpr
 		if (bound.frames.empty())
 			continue;
 		result.push_back(std::move(bound));
+	}
+	return result;
+}
+
+MainWindow::FoundEntry MainWindow::FindModelAsset(const QString &gamePath,
+	const FoundEntry &nextTo)
+{
+	QString wanted = gamePath;
+	wanted.replace(QLatin1Char('\\'), QLatin1Char('/'));
+	wanted = wanted.toLower();
+
+	if (nextTo.valid())
+	{
+		QString sibling = nextTo.displayPath().toLower();
+		sibling.replace(QLatin1Char('\\'), QLatin1Char('/'));
+		sibling = sibling.left(sibling.lastIndexOf(QLatin1Char('/')) + 1) +
+			wanted.mid(wanted.lastIndexOf(QLatin1Char('/')) + 1);
+		const auto bucket = pathIndex_.find(wanted.mid(wanted.lastIndexOf(QLatin1Char('/')) + 1));
+		if (bucket != pathIndex_.end())
+		{
+			for (const IndexedPath &indexed : bucket->second)
+			{
+				if (indexed.entry.pak == nextTo.pak && indexed.entry.nar == nextTo.nar &&
+					indexed.fullPath == sibling)
+					return indexed.entry;
+			}
+		}
+	}
+
+	const auto search = [this, &wanted]()
+	{
+		FoundEntry entry = FindGameTable(wanted);
+		if (!entry.valid())
+			entry = FindArchiveEntryByPath(wanted);
+		return entry;
+	};
+	FoundEntry entry = search();
+	if (!entry.valid() && searchNeighborTables_ && !neighborArchivesScanned_ &&
+		EnsureNeighborArchivesLoaded())
+		entry = search();
+	return entry;
+}
+
+std::shared_ptr<const cso_gui::SpriteImage> MainWindow::LoadSpriteCached(
+	const FoundEntry &entry)
+{
+	// Decoded pixels kept after their model is gone.
+	constexpr qsizetype kSpriteCacheBytes = 256 * 1024 * 1024;
+
+	const void *key = entry.pakEntry ? static_cast<const void *>(entry.pakEntry)
+		: static_cast<const void *>(entry.narEntry);
+	const auto hit = spriteCacheIndex_.find(key);
+	if (hit != spriteCacheIndex_.end())
+	{
+		spriteCache_.splice(spriteCache_.begin(), spriteCache_, hit->second);
+		return hit->second->image;
+	}
+
+	const std::shared_ptr<const cso_gui::SpriteImage> image =
+		cso_gui::LoadSpriteImage(entry.extract());
+	if (!image)
+		return image;
+	qsizetype bytes = 0;
+	for (const auto &frame : image->frames)
+		bytes += frame.image.sizeInBytes();
+	if (bytes > kSpriteCacheBytes)
+		return image;
+	while (!spriteCache_.empty() && spriteCacheBytes_ + bytes > kSpriteCacheBytes)
+	{
+		spriteCacheBytes_ -= spriteCache_.back().bytes;
+		spriteCacheIndex_.erase(spriteCache_.back().entry);
+		spriteCache_.pop_back();
+	}
+	spriteCache_.push_front({ key, image, bytes });
+	spriteCacheIndex_[key] = spriteCache_.begin();
+	spriteCacheBytes_ += bytes;
+	return image;
+}
+
+cso_gui::SpriteLoader MainWindow::MakeSpriteLoader()
+{
+	// One sprite object per path while a model loads: effects compare them.
+	auto cache = std::make_shared<std::map<QString, std::shared_ptr<const cso_gui::EffectSprite>>>();
+	return [this, cache](const QString &path) -> std::shared_ptr<const cso_gui::EffectSprite>
+	{
+		const QString key = path.toLower();
+		const auto hit = cache->find(key);
+		if (hit != cache->end())
+			return hit->second;
+
+		std::shared_ptr<const cso_gui::EffectSprite> sprite;
+		const FoundEntry entry = FindModelAsset(key, FoundEntry());
+		if (entry.valid())
+		{
+			try
+			{
+				if (const auto image = LoadSpriteCached(entry))
+					sprite = cso_gui::MakeEffectSprite(*image, key);
+			}
+			catch (const std::exception &)
+			{
+			}
+		}
+		if (!sprite)
+			missingEffectSprites_ << key.mid(key.lastIndexOf(QLatin1Char('/')) + 1);
+		cache->emplace(key, sprite);
+		return sprite;
+	};
+}
+
+std::vector<cso_gui::ModelViewWidget::Part> MainWindow::LoadModelParts(
+	const FoundEntry &modelRef, const QJsonObject &weaponData)
+{
+	modelParts_.clear();
+	std::vector<cso_gui::ModelViewWidget::Part> result;
+	const cso_gui::SpriteLoader loadSprite = MakeSpriteLoader();
+	for (const cso_gui::PartSpec &spec : cso_gui::WeaponParts(weaponData))
+	{
+		const QString fileName = spec.path.mid(spec.path.lastIndexOf(QLatin1Char('/')) + 1);
+		const FoundEntry entry = FindModelAsset(spec.path, modelRef);
+		auto partModel = std::make_shared<cso_gui::StudioModel>();
+		if (entry.valid())
+		{
+			try
+			{
+				partModel->Load(entry.extract());
+			}
+			catch (const std::exception &)
+			{
+			}
+		}
+		if (!partModel->IsValid())
+		{
+			missingParts_ << fileName;
+			continue;
+		}
+		if (partModel->Textures().empty())
+		{
+			if (auto twin = LoadTwinTextureModel(entry.displayPath()))
+				partModel->ImportTexturesFrom(*twin);
+		}
+		ResolveExternalTextures(partModel);
+		ApplyRememberedTextureFolder(partModel);
+
+		cso_gui::ModelViewWidget::Part part;
+		part.model = partModel;
+		part.boundSprites = LoadModelBoundSprites(entry, partModel->Textures().size(), part.scrolls);
+		// A part's own events (parts are drawn over view models).
+		part.effects = cso_gui::BuildModelEffects(*partModel, QJsonObject(), true, loadSprite);
+
+		ModelPartControl control;
+		control.name = fileName;
+		control.model = partModel;
+		const auto &sequences = partModel->Sequences();
+		for (size_t i = 0; i < spec.states.size(); ++i)
+		{
+			const cso_gui::PartState &source = spec.states[i];
+			cso_gui::ModelViewWidget::PartStateChoice choice;
+			choice.name = source.name;
+			choice.sequence = source.sequence.toInt(0);
+			if (source.sequence.isString())
+			{
+				const QString label = source.sequence.toString();
+				for (size_t s = 0; s < sequences.size(); ++s)
+				{
+					if (QString::fromStdString(sequences[s].label).compare(label, Qt::CaseInsensitive) == 0)
+					{
+						choice.sequence = static_cast<int>(s);
+						break;
+					}
+				}
+			}
+			choice.skin = source.skin;
+			choice.body = source.body;
+			choice.startFrame = source.startFrame;
+			choice.frameRate = source.frameRate;
+			if (source.isDefault)
+				part.state = static_cast<int>(i);
+			control.states << source.name;
+			part.states.push_back(std::move(choice));
+		}
+		control.state = part.state;
+		modelParts_.push_back(std::move(control));
+		result.push_back(std::move(part));
 	}
 	return result;
 }
@@ -4849,7 +5090,9 @@ void MainWindow::LoadTexturesFromFolder()
 	while (it.hasNext())
 		files << it.next();
 
-	const int loaded = ResolveTexturesFromFolderFiles(currentModel_, files);
+	int loaded = ResolveTexturesFromFolderFiles(currentModel_, files);
+	for (const ModelPartControl &part : modelParts_)
+		loaded += ResolveTexturesFromFolderFiles(part.model, files);
 
 	// Refresh the 3D view (its GPU texture cache is keyed off the old
 	// placeholder images) and the texture controls.
@@ -5108,6 +5351,31 @@ void MainWindow::RebuildModelControls()
 		vLayout->addWidget(modelSkinCombo_);
 	}
 
+	for (size_t i = 0; i < modelParts_.size(); ++i)
+	{
+		const ModelPartControl &part = modelParts_[i];
+		vLayout->addWidget(makeCaption(tr("Part: %1").arg(part.name)));
+		auto *combo = makeCombo();
+		combo->addItems(part.states);
+		combo->addItem(tr("(hidden)"));
+		combo->setCurrentIndex(part.state);
+		connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+			[this, i](int index)
+			{
+				if (i >= modelParts_.size())
+					return;
+				modelParts_[i].state = index;
+				modelView_->SetPartState(static_cast<int>(i),
+					index < modelParts_[i].states.size() ? index : -1);
+			});
+		vLayout->addWidget(combo);
+	}
+	if (!missingParts_.isEmpty())
+	{
+		vLayout->addWidget(makeCaption(tr("Model parts not found in the loaded archives: %1")
+			.arg(missingParts_.join(QStringLiteral(", ")))));
+	}
+
 	vLayout->addWidget(makeCaption(tr("Texture")));
 	const auto &textures = currentModel_->Textures();
 	if (!textures.empty())
@@ -5223,6 +5491,31 @@ void MainWindow::RebuildModelControls()
 	modelWireframeCheck_ = new QCheckBox(tr("Wireframe"));
 	connect(modelWireframeCheck_, &QCheckBox::toggled, this, &MainWindow::OnModelWireframeToggled);
 	vLayout->addWidget(modelWireframeCheck_);
+
+	if (modelHasEffects_)
+	{
+		auto *effectsCheck = new QCheckBox(tr("Effect sprites"));
+		effectsCheck->setChecked(showModelEffects_);
+		connect(effectsCheck, &QCheckBox::toggled, this, [this](bool on)
+			{
+				showModelEffects_ = on;
+				QSettings settings;
+				settings.setValue(QStringLiteral("modelEffects"), on);
+				modelView_->SetEffectsVisible(on);
+			});
+		vLayout->addWidget(effectsCheck);
+	}
+	if (!missingEffectSprites_.isEmpty())
+	{
+		// A weapon can name dozens of flashes; keep the panel readable.
+		constexpr int kShown = 6;
+		QString names = missingEffectSprites_.mid(0, kShown).join(QStringLiteral(", "));
+		if (missingEffectSprites_.size() > kShown)
+			names += tr(" and %1 more").arg(missingEffectSprites_.size() - kShown);
+		auto *label = makeCaption(tr("Effect sprites not found in the loaded archives: %1").arg(names));
+		label->setToolTip(missingEffectSprites_.join(QLatin1Char('\n')));
+		vLayout->addWidget(label);
+	}
 
 	const int seqCount = modelView_->SequenceCount();
 	if (seqCount > 0)
@@ -6828,6 +7121,7 @@ void MainWindow::OnModelSequenceChanged(int index)
 	StopModelPlayback();
 
 	const int sequence = index - 1; // combo index 0 = "(rest pose)" = sequence -1
+	modelAnimationLoops_ = 0;
 	modelView_->SetSequence(sequence);
 
 	const int frames = modelView_->CurrentSequenceFrames();
@@ -6842,6 +7136,7 @@ void MainWindow::OnModelSequenceChanged(int index)
 
 void MainWindow::OnModelFrameSliderMoved(int frame)
 {
+	modelAnimationLoops_ = 0;
 	modelView_->SetSequenceFrame(frame);
 	if (modelFrameLabel_ != nullptr)
 		modelFrameLabel_->setText(tr("Frame %1 / %2").arg(frame).arg(modelView_->CurrentSequenceFrames()));
@@ -6864,7 +7159,8 @@ void MainWindow::OnModelPlayToggled(bool play)
 	if (fps <= 0.0f)
 		fps = 30.0f;
 
-	modelAnimationStartFrame_ = modelView_->CurrentSequenceFrame();
+	modelAnimationStartFrame_ = modelView_->CurrentSequenceFrame() +
+		static_cast<float>(modelAnimationLoops_ * std::max(modelView_->CurrentSequenceFrames() - 1, 1));
 	modelAnimationClock_.restart();
 	modelAnimTimer_->start(16);
 	modelPlayButton_->setText(tr("Pause"));
@@ -6890,7 +7186,8 @@ void MainWindow::OnModelAnimationTick()
 	const float elapsedFrame = modelAnimationStartFrame_
 		+ static_cast<float>(modelAnimationClock_.elapsed()) * fps / 1000.0f;
 	const float frame = std::fmod(elapsedFrame, static_cast<float>(cycleFrames));
-	modelView_->SetSequenceFrame(frame);
+	modelAnimationLoops_ = static_cast<int>(elapsedFrame / static_cast<float>(cycleFrames));
+	modelView_->SetSequenceFrame(frame, modelAnimationLoops_, true);
 
 	const int displayFrame = static_cast<int>(std::floor(frame)) % cycleFrames;
 	modelFrameSlider_->blockSignals(true);

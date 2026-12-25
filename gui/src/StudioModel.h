@@ -181,9 +181,26 @@ namespace cso_gui
 		static void TexCoordScale(const Mesh &mesh, const Texture *tex,
 			float &uScale, float &vScale);
 
+		// mstudioevent_t of a sequence. Events 5000 and up are client effects
+		// (muzzle flashes, "#I..." sprite effects), see ModelEffects.
+		struct Event
+		{
+			int frame = 0;
+			int event = 0;
+			std::string options;
+		};
+
+		// mstudioattachment_t: a point fixed to a bone, where effects appear.
+		struct Attachment
+		{
+			int bone = 0;
+			Vec3 origin;  // bone space
+		};
+
 		struct Sequence
 		{
 			std::string label;
+			std::vector<Event> events;
 			float fps = 0.0f;
 			int numframes = 0;
 			int numblends = 0;
@@ -285,7 +302,20 @@ namespace cso_gui
 
 		// Re-skin every triangle to the given sequence's pose at a fractional
 		// frame index. sequenceIndex -1 (or out of range) applies the rest pose.
-		void ApplyFrame(int sequenceIndex, float frame);
+		//
+		// mergeWith: for a view model part (v_linkattacksg_parts.mdl). A bone
+		// named like a bone of that model (case ignored) takes its current
+		// transform, as the game's StudioMergeBones does, so the part follows
+		// the weapon. Pose the main model first.
+		void ApplyFrame(int sequenceIndex, float frame,
+			const StudioModel *mergeWith = nullptr);
+
+		const std::vector<Attachment> &Attachments() const { return attachments_; }
+		// Model-space position of an attachment in the pose last set by
+		// ApplyFrame (the rest pose before the first call).
+		bool CurrentAttachmentPosition(int attachment, Vec3 &out) const;
+		// The same for any sequence and frame, leaving the current pose alone.
+		bool AttachmentPosition(int sequenceIndex, float frame, int attachment, Vec3 &out) const;
 
 		// Position of the two "blending" controllers (0..255) that mix the blends
 		// of a multi-blend sequence (CS player models: 9 blends = 3x3 grid of aim
@@ -346,6 +376,9 @@ namespace cso_gui
 		std::vector<Texture> textures_;
 		std::vector<Sequence> sequences_;
 		std::vector<DecodedSequence> decodedSequences_;
+		std::vector<Attachment> attachments_;
+		// Bone world matrices of the pose last set by ApplyFrame.
+		std::vector<std::array<float, 16>> worldBones_;
 		// Version 2026: inverse of every bone's rest-pose world matrix
 		// (rigid, 16 floats each, same layout as the internal Matrix4), used
 		// to turn bind-space vertices into bone-local ones when skinning.
@@ -367,6 +400,10 @@ namespace cso_gui
 		void ParseTextures2026(const Header &h);
 		void ParseBodyParts2026(const Header &h);
 		void ParseSequences(const Header &h);
+		void ParseAttachments();
+		// World matrix of every bone in a pose.
+		std::vector<std::array<float, 16>> PoseBones(int sequenceIndex, float frame,
+			const StudioModel *mergeWith) const;
 		// Decodes sequences_[sequenceIndex] from `data`. `bias` converts the
 		// sequence's animindex into an offset inside `data` (0 for the .mdl
 		// itself, see AppendExternalSequences for .seq files).
