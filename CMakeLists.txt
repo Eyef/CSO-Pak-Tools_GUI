@@ -79,6 +79,9 @@ add_executable(cso-pak-gui WIN32
 	gui/src/ModelViewWidget.cpp
 	gui/src/SpriteImage.h
 	gui/src/SpriteImage.cpp
+	gui/src/ModelEffects.h
+	gui/src/ModelEffects.cpp
+	gui/resources/data.qrc
 	gui/src/ByteCursor.h
 	gui/src/DxtDecompress.h
 	gui/src/DxtDecompress.cpp

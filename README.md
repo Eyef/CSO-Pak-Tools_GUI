@@ -703,6 +703,31 @@ whole step.
   [".nar write support and ICE models"](#nar-write-support-and-ice-models)
   for their options.
 
+## Model effect sprites and weapon parts
+
+The model view also shows what the game draws with a `.mdl` but the file does
+not contain:
+
+- **Event sprites.** `#I<N> ...` effect events and numeric muzzle flash events
+  of a sequence, from the `.mdl` or its `.seq` files, draw
+  `sprites/muzzleflash<N>.spr` at the event's attachment. They play with the
+  animation and the frame slider. "Effect sprites" turns them off; sprites the
+  loaded archives lack are listed under it. As in the game, a flash without an
+  explicit time lasts one frame, and of two events with the same number on the
+  same frame only the first is shown.
+- **Weapon parts.** Some view models are drawn together with a second model
+  (`v_linkattacksg.mdl` + `v_linkattacksg_parts.mdl`). Its bones follow the
+  weapon's bones of the same name. A "Part" combo picks its state (the state's
+  animation advances while the weapon's animation plays) or hides it.
+- **Attached sprites** some weapons keep on themselves during a sequence. They
+  stay when another animation is selected, until a step there removes them or
+  their own time runs out.
+- **Flowing textures.** Some weapons scroll the textures of a bodypart
+  (`v_halogun.mdl`), and a model's JSON can do it per texture (`uvScroll`).
+
+Which weapon has which parts, attached sprites and scrolled bodyparts is written only in the
+game's `client.dll`, so it cannot be detected from the model files.
+
 ## Converting 2026 models to classic v10
 
 The stock GoldSrc/Steam client cannot read version 2026 models, so the browser
