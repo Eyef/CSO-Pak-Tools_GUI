@@ -1,0 +1,5 @@
+<RCC>
+	<qresource prefix="/">
+		<file>cso_weapon_data.json</file>
+	</qresource>
+</RCC>
